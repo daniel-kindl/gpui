@@ -61,6 +61,14 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn last_present_count(&self) -> Option<u32> {
+            match *self {}
+        }
+
+        pub(crate) fn frame_statistics(&self) -> Option<(u32, i64)> {
+            match *self {}
+        }
+
         #[cfg(feature = "test-support")]
         pub(crate) fn render_to_image(
             &mut self,

@@ -68,6 +68,11 @@ pub struct WindowsWindowState {
     pub direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
+    /// Pleat patch: how many times GPUI asked this window to draw, and the
+    /// swap chain's present count of each frame still waiting to be
+    /// presented, oldest first.
+    frames_drawn: Cell<u64>,
+    pending_presents: RefCell<std::collections::VecDeque<(u32, u64)>>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -115,6 +120,43 @@ pub(crate) struct WindowsWindowInner {
 }
 
 impl WindowsWindowState {
+    /// Pleat patch: reports the frame that the latest frame statistics show
+    /// on the display. Frames presented between two checks are not
+    /// reported: the statistics name only the latest present.
+    pub(crate) fn report_presented_frame(&self) {
+        let mut pending = self.pending_presents.borrow_mut();
+        if pending.is_empty() {
+            return;
+        }
+        let Some((count, qpc)) = self.renderer.borrow().frame_statistics() else {
+            return;
+        };
+        let mut presented = None;
+        while let Some(&(pending_count, frame)) = pending.front() {
+            if pending_count > count {
+                break;
+            }
+            pending.pop_front();
+            if pending_count == count {
+                presented = Some(frame);
+            }
+        }
+        drop(pending);
+        let Some(frame) = presented else {
+            return;
+        };
+        let Some(presented_at) = qpc_instant(qpc) else {
+            return;
+        };
+        if let Some(mut callback) = self.callbacks.frame_presented.take() {
+            callback(FramePresented {
+                frame,
+                presented_at,
+            });
+            self.callbacks.frame_presented.set(Some(callback));
+        }
+    }
+
     fn new(
         hwnd: HWND,
         graphics: &GraphicsSession,
@@ -182,6 +224,8 @@ impl WindowsWindowState {
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
+            frames_drawn: Cell::new(0),
+            pending_presents: RefCell::new(std::collections::VecDeque::new()),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -417,6 +461,8 @@ pub(crate) struct Callbacks {
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+    /// Pleat patch.
+    pub(crate) frame_presented: Cell<Option<Box<dyn FnMut(FramePresented)>>>,
 }
 
 struct WindowCreateContext {
@@ -1062,11 +1108,31 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
+        let frame = self.state.frames_drawn.get() + 1;
+        self.state.frames_drawn.set(frame);
+        let mut renderer = self.state.renderer.borrow_mut();
+        let drawn = renderer
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .is_some();
+        // Pleat patch: remember the present count of this frame, so the
+        // frame statistics can tell when it reached the display.
+        let callback = self.state.callbacks.frame_presented.take();
+        let wants_feedback = callback.is_some();
+        self.state.callbacks.frame_presented.set(callback);
+        if drawn
+            && wants_feedback
+            && let Some(count) = renderer.last_present_count()
+        {
+            self.state
+                .pending_presents
+                .borrow_mut()
+                .push_back((count, frame));
+        }
+    }
+
+    fn on_frame_presented(&self, callback: Box<dyn FnMut(FramePresented)>) {
+        self.state.callbacks.frame_presented.set(Some(callback));
     }
 
     #[cfg(feature = "test-support")]
@@ -1803,5 +1869,30 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+}
+
+/// Pleat patch: converts a QPC time to an `Instant` by reading both clocks
+/// now.
+fn qpc_instant(qpc: i64) -> Option<std::time::Instant> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let instant_now = std::time::Instant::now();
+    let mut now = 0;
+    let mut frequency = 0;
+    unsafe {
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut frequency).ok()?;
+    }
+    if frequency <= 0 {
+        return None;
+    }
+    let ticks_to_duration = |ticks: i64| {
+        let nanoseconds = i128::from(ticks) * 1_000_000_000 / i128::from(frequency);
+        std::time::Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(u64::MAX))
+    };
+    if now >= qpc {
+        instant_now.checked_sub(ticks_to_duration(now - qpc))
+    } else {
+        instant_now.checked_add(ticks_to_duration(qpc - now))
     }
 }

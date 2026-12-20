@@ -53,10 +53,10 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_NONE,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -393,6 +393,24 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
+    }
+
+    /// Pleat patch: how many times the swap chain was presented, after the
+    /// last present.
+    pub fn last_present_count(&self) -> Option<u32> {
+        let resources = self.resources.as_ref()?;
+        unsafe { resources.swap_chain.GetLastPresentCount() }.ok()
+    }
+
+    /// Pleat patch: the present count of the latest present that reached
+    /// the display, and when it did, in QPC ticks. In the flip model the
+    /// count is the one [`last_present_count`](Self::last_present_count)
+    /// gave after that present.
+    pub fn frame_statistics(&self) -> Option<(u32, i64)> {
+        let resources = self.resources.as_ref()?;
+        let mut statistics = DXGI_FRAME_STATISTICS::default();
+        unsafe { resources.swap_chain.GetFrameStatistics(&mut statistics) }.ok()?;
+        Some((statistics.PresentCount, statistics.SyncQPCTime))
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.

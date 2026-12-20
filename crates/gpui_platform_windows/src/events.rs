@@ -1386,6 +1386,9 @@ impl WindowsWindowInner {
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
+        // Pleat patch: the vsync thread paints every window each vsync, so
+        // the frame statistics are checked once per vsync.
+        self.state.report_presented_frame();
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();
