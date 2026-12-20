@@ -12289,6 +12289,57 @@ mod tests {
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
     }
+
+    /// Requests another window's frame while this window draws, as a nested
+    /// message pump on Windows does.
+    struct RequestsFrameWhileDrawing {
+        other: crate::TestWindow,
+        wakes_during_draw: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Render for RequestsFrameWhileDrawing {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let before = self.other.frame_wake_count();
+            self.other
+                .simulate_frame_request(RequestFrameOptions::default());
+            self.wakes_during_draw
+                .set(Some(self.other.frame_wake_count() - before));
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn test_skipped_reentrant_frame_request_wakes_the_platform(cx: &mut TestAppContext) {
+        let other = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+            .expect("open the other window");
+        let other = cx.test_window(other.into());
+        let wakes_during_draw = Rc::new(Cell::new(None));
+        let drawing = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| {
+                cx.new(|_| RequestsFrameWhileDrawing {
+                    other: other.clone(),
+                    wakes_during_draw: wakes_during_draw.clone(),
+                })
+            })
+            .expect("open the drawing window");
+        wakes_during_draw.set(None);
+        let drawing_window = cx.test_window(drawing.into());
+        drawing
+            .update(cx, |_, window, _| window.refresh())
+            .expect("refresh the drawing window");
+        drawing_window.simulate_frame_request(RequestFrameOptions {
+            force_render: true,
+            ..Default::default()
+        });
+        // The skipped request must ask the platform to request again: a
+        // platform that paints only on demand would never draw it otherwise.
+        assert!(wakes_during_draw.get().expect("the drawing window drew") > 0);
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
