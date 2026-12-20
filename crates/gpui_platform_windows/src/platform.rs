@@ -1230,8 +1230,15 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.window_from_hwnd(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+        self.window_from_hwnd(msg.hwnd).is_some_and(|window| {
+            let handled = window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0);
+            if handled {
+                // Pleat patch: a handled key, such as Backspace, has no
+                // WM_CHAR, so its frame is drawn here.
+                window.draw_after_input(msg.hwnd);
+            }
+            handled
+        })
     }
 
     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.

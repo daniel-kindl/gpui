@@ -167,10 +167,40 @@ impl WindowsWindowInner {
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
+        if handled.is_some()
+            && matches!(
+                msg,
+                WM_CHAR
+                    | WM_IME_COMPOSITION
+                    | WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_RBUTTONUP
+                    | WM_MBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_MOUSEHWHEEL
+            )
+        {
+            self.draw_after_input(handle);
+        }
         if let Some(n) = handled {
             LRESULT(n)
         } else {
             unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
+        }
+    }
+
+    /// Pleat patch: draws at once when input asked for a frame, instead of at
+    /// the next vsync, so the frame with the input's effect is presented up
+    /// to one refresh sooner. A nested draw is deferred as usual.
+    pub(crate) fn draw_after_input(&self, handle: HWND) {
+        if self
+            .state
+            .frame_demand
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.draw_window(handle, false);
         }
     }
 
