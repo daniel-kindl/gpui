@@ -2339,11 +2339,14 @@ impl Window {
                     return;
                 }
 
-                let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
-                    handle
+                if !next_frame_callbacks.borrow().is_empty() {
+                    // Pleat patch: take the callbacks only once the window
+                    // can be updated. A frame requested while the app is
+                    // busy (a nested input message on Windows) fails here,
+                    // and its callbacks must wait for the next frame.
+                    let ran = handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in pending_next_frame_callbacks {
+                            for callback in next_frame_callbacks.take() {
                                 callback(window, cx);
                             }
                         })
@@ -2354,6 +2357,11 @@ impl Window {
                             )
                         })
                         .log_err();
+                    if ran.is_none() {
+                        deferred_force_render |= force_render;
+                        invalidator.wake_platform();
+                        return;
+                    }
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
@@ -12306,6 +12314,37 @@ mod tests {
                 .set(Some(self.other.frame_wake_count() - before));
             div()
         }
+    }
+
+    #[gpui::test]
+    fn test_frame_requested_while_the_app_is_busy_keeps_next_frame_callbacks(
+        cx: &mut TestAppContext,
+    ) {
+        // Test mode draws during effect flushing; production mode waits for
+        // the platform's frame requests.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+            .expect("open the window");
+        let platform_window = cx.test_window(window.into());
+        // An inactive window would throttle the second request.
+        platform_window.simulate_active_status_change(true);
+        let callback_ran = Rc::new(Cell::new(false));
+        window
+            .update(cx, |_, window, _| {
+                let callback_ran = callback_ran.clone();
+                window.on_next_frame(move |_, _| callback_ran.set(true));
+            })
+            .expect("queue a next-frame callback");
+        let wakes_before = platform_window.frame_wake_count();
+        // A nested input message on Windows can draw while the app is busy.
+        cx.update(|_| platform_window.simulate_frame_request(RequestFrameOptions::default()));
+        assert!(!callback_ran.get());
+        assert!(platform_window.frame_wake_count() > wakes_before);
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert!(callback_ran.get());
     }
 
     #[gpui::test]

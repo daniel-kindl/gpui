@@ -80,8 +80,8 @@ pub struct WindowsWindowState {
     /// presented, oldest first.
     frames_drawn: Cell<u64>,
     pending_presents: RefCell<std::collections::VecDeque<(u32, u64)>>,
-    /// Vsyncs checked since the last present without reporting it all.
-    presentation_polls: Cell<u32>,
+    /// When the latest frame was presented to the swap chain.
+    last_present_at: Cell<Option<Instant>>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -177,15 +177,18 @@ impl WindowsWindowState {
     }
 
     /// Asks for the next vsync's frame to check the statistics again, for a
-    /// few vsyncs after the last present. Statistics that stay unavailable
-    /// or stale then end the wait: an idle window must not keep painting.
+    /// while after the last present. Statistics that stay unavailable or
+    /// stale then end the wait: an idle window must not keep painting. The
+    /// wait is timed, not counted, because draws after input check too.
     fn poll_presentation_again(&self, pending: &mut std::collections::VecDeque<(u32, u64)>) {
-        let Some(polls) = next_presentation_poll(self.presentation_polls.get()) else {
+        let expired = self
+            .last_present_at
+            .get()
+            .is_none_or(|presented| presentation_wait_expired(presented, Instant::now()));
+        if expired {
             pending.clear();
-            self.presentation_polls.set(0);
             return;
-        };
-        self.presentation_polls.set(polls);
+        }
         self.frame_demand.store(true, Ordering::Release);
     }
 
@@ -259,7 +262,7 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             frames_drawn: Cell::new(0),
             pending_presents: RefCell::new(std::collections::VecDeque::new()),
-            presentation_polls: Cell::new(0),
+            last_present_at: Cell::new(None),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -1159,7 +1162,7 @@ impl PlatformWindow for WindowsWindow {
             && let Some(count) = renderer.last_present_count()
         {
             push_present(&mut self.state.pending_presents.borrow_mut(), count, frame);
-            self.state.presentation_polls.set(0);
+            self.state.last_present_at.set(Some(Instant::now()));
             self.state.frame_demand.store(true, Ordering::Release);
         }
     }
@@ -1928,15 +1931,14 @@ fn push_present(pending: &mut std::collections::VecDeque<(u32, u64)>, count: u32
     pending.push_back((count, frame));
 }
 
-/// The statistics are checked at most this many times after a present
-/// (Pleat patch).
-const MAX_PRESENTATION_POLLS: u32 = 16;
+/// How long after a present the statistics are checked for it (Pleat
+/// patch): many refreshes even at 60 Hz.
+const MAX_PRESENTATION_WAIT: Duration = Duration::from_millis(250);
 
-/// The poll count after one more unfinished check, or `None` when the
-/// checks are used up and the pending feedback is dropped.
-fn next_presentation_poll(polls: u32) -> Option<u32> {
-    let polls = polls + 1;
-    (polls < MAX_PRESENTATION_POLLS).then_some(polls)
+/// Whether the wait for the presentation of a frame presented to the swap
+/// chain at `presented` is over at `now`.
+fn presentation_wait_expired(presented: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(presented) > MAX_PRESENTATION_WAIT
 }
 
 /// When the present was shown, in QPC ticks (Pleat patch). DXGI times a
@@ -1989,19 +1991,22 @@ fn refresh_period_qpc() -> Option<i64> {
 
 #[cfg(test)]
 mod presented_qpc_tests {
-    use super::{MAX_PRESENTATION_POLLS, next_presentation_poll, presented_qpc, push_present};
+    use super::{MAX_PRESENTATION_WAIT, presentation_wait_expired, presented_qpc, push_present};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn presentation_checks_stop_after_the_maximum() {
-        // The draw after the present is the first check; each retry is one
-        // more, so the checks total MAX_PRESENTATION_POLLS.
-        let mut polls = 0;
-        let mut checks = 1;
-        while let Some(next) = next_presentation_poll(polls) {
-            polls = next;
-            checks += 1;
-        }
-        assert_eq!(checks, MAX_PRESENTATION_POLLS);
+    fn presentation_wait_is_timed_not_counted() {
+        // Any number of checks inside the wait keeps it; only time ends it.
+        let presented = Instant::now();
+        assert!(!presentation_wait_expired(presented, presented));
+        assert!(!presentation_wait_expired(
+            presented,
+            presented + MAX_PRESENTATION_WAIT
+        ));
+        assert!(presentation_wait_expired(
+            presented,
+            presented + MAX_PRESENTATION_WAIT + Duration::from_millis(1)
+        ));
     }
 
     #[test]
