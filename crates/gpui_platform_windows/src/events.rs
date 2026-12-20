@@ -1395,6 +1395,10 @@ impl WindowsWindowInner {
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
+        // Pleat patch: validate first, so an invalidation that the vsync
+        // thread raises while this draw runs (for presentation feedback, a
+        // gesture or a new frame) is kept and drawn.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
         // Pleat patch: the vsync thread paints a window at each vsync while
         // a drawn frame waits for its report, so the frame statistics are
         // checked once per vsync until then.
@@ -1428,9 +1432,6 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
-        // Pleat patch: validate before the frame, so an invalidation that the
-        // vsync thread raises while the frame runs is kept and drawn.
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
