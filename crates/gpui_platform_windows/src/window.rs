@@ -180,13 +180,11 @@ impl WindowsWindowState {
     /// few vsyncs after the last present. Statistics that stay unavailable
     /// or stale then end the wait: an idle window must not keep painting.
     fn poll_presentation_again(&self, pending: &mut std::collections::VecDeque<(u32, u64)>) {
-        const MAX_POLLS: u32 = 16;
-        let polls = self.presentation_polls.get() + 1;
-        if polls > MAX_POLLS {
+        let Some(polls) = next_presentation_poll(self.presentation_polls.get()) else {
             pending.clear();
             self.presentation_polls.set(0);
             return;
-        }
+        };
         self.presentation_polls.set(polls);
         self.frame_demand.store(true, Ordering::Release);
     }
@@ -1930,6 +1928,17 @@ fn push_present(pending: &mut std::collections::VecDeque<(u32, u64)>, count: u32
     pending.push_back((count, frame));
 }
 
+/// The statistics are checked at most this many times after a present
+/// (Pleat patch).
+const MAX_PRESENTATION_POLLS: u32 = 16;
+
+/// The poll count after one more unfinished check, or `None` when the
+/// checks are used up and the pending feedback is dropped.
+fn next_presentation_poll(polls: u32) -> Option<u32> {
+    let polls = polls + 1;
+    (polls < MAX_PRESENTATION_POLLS).then_some(polls)
+}
+
 /// When the present was shown, in QPC ticks (Pleat patch). DXGI times a
 /// sample refresh, which can come after the present's refresh: then the
 /// time goes back one refresh period per refresh in between. Without a
@@ -1980,7 +1989,20 @@ fn refresh_period_qpc() -> Option<i64> {
 
 #[cfg(test)]
 mod presented_qpc_tests {
-    use super::{presented_qpc, push_present};
+    use super::{MAX_PRESENTATION_POLLS, next_presentation_poll, presented_qpc, push_present};
+
+    #[test]
+    fn presentation_checks_stop_after_the_maximum() {
+        // The draw after the present is the first check; each retry is one
+        // more, so the checks total MAX_PRESENTATION_POLLS.
+        let mut polls = 0;
+        let mut checks = 1;
+        while let Some(next) = next_presentation_poll(polls) {
+            polls = next;
+            checks += 1;
+        }
+        assert_eq!(checks, MAX_PRESENTATION_POLLS);
+    }
 
     #[test]
     fn a_new_swap_chain_drops_the_old_counts() {

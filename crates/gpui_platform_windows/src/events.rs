@@ -1389,10 +1389,12 @@ impl WindowsWindowInner {
             // re-invalidates a window with frame demand at each vsync (see
             // `begin_vsync_thread`), so the deferred frame still gets drawn,
             // at most one vsync late.
+            // Validate before setting demand: the vsync thread may invalidate
+            // in between, and that invalidation must survive.
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             self.state
                 .frame_demand
                 .store(true, std::sync::atomic::Ordering::Release);
-            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
         // Pleat patch: validate first, so an invalidation that the vsync
