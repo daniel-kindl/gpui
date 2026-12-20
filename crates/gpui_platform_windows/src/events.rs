@@ -1366,7 +1366,13 @@ impl WindowsWindowInner {
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
+            // Pleat patch: DirectManipulation runs on manual updates, which
+            // only a frame pumps, so a touchpad contact asks for frames.
+            self.state
+                .frame_demand
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         None
     }
 
@@ -1396,6 +1402,11 @@ impl WindowsWindowInner {
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();
+        if self.state.direct_manipulation.needs_updates() {
+            self.state
+                .frame_demand
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
@@ -1417,6 +1428,9 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // Pleat patch: validate before the frame, so an invalidation that the
+        // vsync thread raises while the frame runs is kept and drawn.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
@@ -1426,7 +1440,6 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
     }

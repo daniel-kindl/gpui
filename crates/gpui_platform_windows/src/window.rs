@@ -80,6 +80,8 @@ pub struct WindowsWindowState {
     /// presented, oldest first.
     frames_drawn: Cell<u64>,
     pending_presents: RefCell<std::collections::VecDeque<(u32, u64)>>,
+    /// Vsyncs checked since the last present without reporting it all.
+    presentation_polls: Cell<u32>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -138,8 +140,7 @@ impl WindowsWindowState {
         let Some((count, present_refresh, sync_refresh, sync_qpc)) =
             self.renderer.borrow().frame_statistics()
         else {
-            // Check again at the next vsync.
-            self.frame_demand.store(true, Ordering::Release);
+            self.poll_presentation_again(&mut pending);
             return;
         };
         let mut presented = None;
@@ -153,7 +154,7 @@ impl WindowsWindowState {
             }
         }
         if !pending.is_empty() {
-            self.frame_demand.store(true, Ordering::Release);
+            self.poll_presentation_again(&mut pending);
         }
         drop(pending);
         let Some(frame) = presented else {
@@ -173,6 +174,21 @@ impl WindowsWindowState {
             });
             self.callbacks.frame_presented.set(Some(callback));
         }
+    }
+
+    /// Asks for the next vsync's frame to check the statistics again, for a
+    /// few vsyncs after the last present. Statistics that stay unavailable
+    /// or stale then end the wait: an idle window must not keep painting.
+    fn poll_presentation_again(&self, pending: &mut std::collections::VecDeque<(u32, u64)>) {
+        const MAX_POLLS: u32 = 16;
+        let polls = self.presentation_polls.get() + 1;
+        if polls > MAX_POLLS {
+            pending.clear();
+            self.presentation_polls.set(0);
+            return;
+        }
+        self.presentation_polls.set(polls);
+        self.frame_demand.store(true, Ordering::Release);
     }
 
     fn new(
@@ -245,6 +261,7 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             frames_drawn: Cell::new(0),
             pending_presents: RefCell::new(std::collections::VecDeque::new()),
+            presentation_polls: Cell::new(0),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -1144,6 +1161,7 @@ impl PlatformWindow for WindowsWindow {
             && let Some(count) = renderer.last_present_count()
         {
             push_present(&mut self.state.pending_presents.borrow_mut(), count, frame);
+            self.state.presentation_polls.set(0);
             self.state.frame_demand.store(true, Ordering::Release);
         }
     }

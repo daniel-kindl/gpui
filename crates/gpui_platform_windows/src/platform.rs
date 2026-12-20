@@ -258,7 +258,8 @@ impl WindowsPlatform {
         // Pleat patch: a DirectComposition swap chain reaches the display one
         // vsync later than a window swap chain, and Pleat's windows are
         // opaque, so DirectComposition is off unless the variable is "0" or
-        // "false".
+        // "false". Without it the swap chain ignores alpha: transparent and
+        // blurred window backgrounds need the variable.
         let disable_direct_composition = !matches!(
             std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").as_deref(),
             Ok("0" | "false")

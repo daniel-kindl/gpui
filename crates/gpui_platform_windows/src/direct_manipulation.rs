@@ -26,7 +26,15 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// Pleat patch: frames still to pump after a touchpad contact, and
+    /// whether a gesture or its inertia runs. Updates are manual, so these
+    /// keep frames coming on an otherwise idle window.
+    contact_frames: Cell<u32>,
+    gesture_running: Rc<Cell<bool>>,
 }
+
+/// Frames pumped after a touchpad contact that starts no gesture.
+const CONTACT_FRAMES: u32 = 30;
 
 impl DirectManipulationHandler {
     pub fn new(window: HWND, scale_factor: f32) -> Result<Self> {
@@ -65,12 +73,14 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let gesture_running = Rc::new(Cell::new(false));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&gesture_running),
                 )
                 .into();
 
@@ -86,6 +96,8 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                contact_frames: Cell::new(0),
+                gesture_running,
             })
         }
     }
@@ -94,21 +106,33 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    /// Returns whether a touchpad contact was handed to the viewport.
+    pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
-            if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
+            if GetPointerType(pointer_id, &mut pointer_type).is_ok()
+                && pointer_type == PT_TOUCHPAD
+                && self.viewport.SetContact(pointer_id).log_err().is_some()
             {
-                self.viewport.SetContact(pointer_id).log_err();
+                self.contact_frames.set(CONTACT_FRAMES);
+                return true;
             }
         }
+        false
     }
 
     pub fn update(&self) {
         unsafe {
             self.update_manager.Update(None).log_err();
         }
+        self.contact_frames
+            .set(self.contact_frames.get().saturating_sub(1));
+    }
+
+    /// Whether the viewport still needs manual updates (Pleat patch).
+    pub fn needs_updates(&self) -> bool {
+        self.gesture_running.get() || self.contact_frames.get() > 0
     }
 
     pub fn drain_events(&self) -> Vec<PlatformInput> {
@@ -143,6 +167,7 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    gesture_running: Rc<Cell<bool>>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +175,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        gesture_running: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             window,
@@ -160,6 +186,7 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            gesture_running,
         }
     }
 
@@ -214,6 +241,8 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         if current == previous {
             return Ok(());
         }
+        self.gesture_running
+            .set(current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA);
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
