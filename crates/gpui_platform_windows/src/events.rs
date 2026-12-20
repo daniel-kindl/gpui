@@ -1929,7 +1929,7 @@ fn is_input_message(msg: u32) -> bool {
 mod input_message_tests {
     // Not `super::*`: it brings in `gpui::test`, which shadows `#[test]`.
     use super::is_input_message;
-    use windows::Win32::UI::{Input::Ime::WM_IME_COMPOSITION, WindowsAndMessaging::*};
+    use windows::Win32::UI::WindowsAndMessaging::*;
 
     #[test]
     fn dispatched_input_draws_at_once() {
