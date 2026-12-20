@@ -45,6 +45,9 @@ struct TrackedWindow {
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
+    /// Whether the window wants a frame (Pleat patch, see
+    /// `WindowsWindowState::frame_demand`).
+    frame_demand: Arc<AtomicBool>,
 }
 
 impl TrackedWindow {
@@ -488,6 +491,7 @@ impl WindowsPlatform {
                     for hwnd in all_windows.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                            hwnd.frame_demand.store(true, Ordering::Release);
                             unsafe {
                                 PostMessageW(
                                     Some(hwnd.as_raw()),
@@ -497,6 +501,11 @@ impl WindowsPlatform {
                                 )
                             }
                             .log_err();
+                        }
+                        // Pleat patch: an idle window is not repainted, so
+                        // it costs no work at each vsync.
+                        if !hwnd.frame_demand.swap(false, Ordering::AcqRel) {
+                            continue;
                         }
                         if let Some(signal_at) = signal_at {
                             if presentable {
@@ -783,6 +792,7 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             presentable: AtomicBool::new(false),
+            frame_demand: window.state.frame_demand.clone(),
         });
 
         Ok(Box::new(window))

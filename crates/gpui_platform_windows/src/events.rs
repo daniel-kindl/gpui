@@ -1380,14 +1380,18 @@ impl WindowsWindowInner {
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
+            // re-invalidates a window with frame demand at each vsync (see
             // `begin_vsync_thread`), so the deferred frame still gets drawn,
             // at most one vsync late.
+            self.state
+                .frame_demand
+                .store(true, std::sync::atomic::Ordering::Release);
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
-        // Pleat patch: the vsync thread paints every window each vsync, so
-        // the frame statistics are checked once per vsync.
+        // Pleat patch: the vsync thread paints a window at each vsync while
+        // a drawn frame waits for its report, so the frame statistics are
+        // checked once per vsync until then.
         self.state.report_presented_frame();
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 

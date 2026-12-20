@@ -6,7 +6,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -58,6 +61,10 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    /// Pleat patch: set when GPUI wants a frame, or a drawn frame still
+    /// waits for its presentation report. The vsync thread repaints only a
+    /// window with demand, so an idle window costs no work at each vsync.
+    pub(crate) frame_demand: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -131,6 +138,8 @@ impl WindowsWindowState {
         let Some((count, present_refresh, sync_refresh, sync_qpc)) =
             self.renderer.borrow().frame_statistics()
         else {
+            // Check again at the next vsync.
+            self.frame_demand.store(true, Ordering::Release);
             return;
         };
         let mut presented = None;
@@ -142,6 +151,9 @@ impl WindowsWindowState {
             if pending_count == count {
                 presented = Some(frame);
             }
+        }
+        if !pending.is_empty() {
+            self.frame_demand.store(true, Ordering::Release);
         }
         drop(pending);
         let Some(frame) = presented else {
@@ -222,6 +234,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_demand: Arc::new(AtomicBool::new(true)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -1131,7 +1144,19 @@ impl PlatformWindow for WindowsWindow {
             && let Some(count) = renderer.last_present_count()
         {
             push_present(&mut self.state.pending_presents.borrow_mut(), count, frame);
+            self.state.frame_demand.store(true, Ordering::Release);
         }
+    }
+
+    // Pleat patch: GPUI asks for a frame through these. The vsync thread
+    // paints the window at the next vsync.
+    fn schedule_frame(&self) {
+        self.state.frame_demand.store(true, Ordering::Release);
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_demand = self.state.frame_demand.clone();
+        Some(Rc::new(move || frame_demand.store(true, Ordering::Release)))
     }
 
     fn on_frame_presented(&self, callback: Box<dyn FnMut(FramePresented)>) {
