@@ -167,30 +167,7 @@ impl WindowsWindowInner {
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
-        if handled.is_some()
-            && matches!(
-                msg,
-                WM_CHAR
-                    | WM_IME_COMPOSITION
-                    | WM_LBUTTONDOWN
-                    | WM_RBUTTONDOWN
-                    | WM_MBUTTONDOWN
-                    | WM_LBUTTONUP
-                    | WM_RBUTTONUP
-                    | WM_MBUTTONUP
-                    | WM_XBUTTONDOWN
-                    | WM_XBUTTONUP
-                    | WM_NCLBUTTONDOWN
-                    | WM_NCLBUTTONDBLCLK
-                    | WM_NCRBUTTONDOWN
-                    | WM_NCMBUTTONDOWN
-                    | WM_NCLBUTTONUP
-                    | WM_NCRBUTTONUP
-                    | WM_NCMBUTTONUP
-                    | WM_MOUSEWHEEL
-                    | WM_MOUSEHWHEEL
-            )
-        {
+        if is_input_message(msg) && handled.is_some() {
             self.draw_after_input(handle);
         }
         if let Some(n) = handled {
@@ -1915,5 +1892,78 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+/// Pleat patch: whether `msg` is input that GPUI dispatches from the window
+/// procedure, after which the window draws at once if it wants a frame.
+/// Key down goes through `translate_accelerator` instead.
+fn is_input_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_CHAR
+            | WM_KEYUP
+            | WM_SYSKEYUP
+            | WM_IME_COMPOSITION
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONUP
+            | WM_MBUTTONUP
+            | WM_XBUTTONUP
+            | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK
+            | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN
+            | WM_NCLBUTTONUP
+            | WM_NCRBUTTONUP
+            | WM_NCMBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+
+#[cfg(test)]
+mod input_message_tests {
+    use super::*;
+
+    #[test]
+    fn dispatched_input_draws_at_once() {
+        for msg in [
+            WM_CHAR,
+            WM_KEYUP,
+            WM_SYSKEYUP,
+            WM_IME_COMPOSITION,
+            WM_LBUTTONDOWN,
+            WM_RBUTTONDOWN,
+            WM_MBUTTONDOWN,
+            WM_XBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_RBUTTONUP,
+            WM_MBUTTONUP,
+            WM_XBUTTONUP,
+            WM_NCLBUTTONDOWN,
+            WM_NCLBUTTONDBLCLK,
+            WM_NCRBUTTONDOWN,
+            WM_NCMBUTTONDOWN,
+            WM_NCLBUTTONUP,
+            WM_NCRBUTTONUP,
+            WM_NCMBUTTONUP,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+        ] {
+            assert!(is_input_message(msg), "message {msg:#x}");
+        }
+    }
+
+    #[test]
+    fn other_messages_wait_for_the_vsync() {
+        // Paint, moves and hovers draw through the vsync thread; key down
+        // draws in translate_accelerator.
+        for msg in [WM_PAINT, WM_MOUSEMOVE, WM_SIZE, WM_KEYDOWN, WM_TIMER] {
+            assert!(!is_input_message(msg), "message {msg:#x}");
+        }
     }
 }
