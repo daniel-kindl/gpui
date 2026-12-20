@@ -255,8 +255,14 @@ impl WindowsPlatform {
             .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
 
-        let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
-            .is_ok_and(|value| value == "true" || value == "1");
+        // Pleat patch: a DirectComposition swap chain reaches the display one
+        // vsync later than a window swap chain, and Pleat's windows are
+        // opaque, so DirectComposition is off unless the variable is "0" or
+        // "false".
+        let disable_direct_composition = !matches!(
+            std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").as_deref(),
+            Ok("0" | "false")
+        );
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
         let system_notifications = SystemNotificationState::new(&foreground_executor);
