@@ -1576,6 +1576,8 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// How many frames this window has handed to the platform (Pleat patch).
+    frames_drawn: Cell<u64>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2779,6 +2781,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            frames_drawn: Cell::new(0),
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3614,6 +3617,20 @@ impl Window {
         self.appearance
     }
 
+    /// How many frames this window has handed to the platform (Pleat patch).
+    /// While a frame is painted, the frame it ends up in is this value plus
+    /// one; [`FramePresented::frame`] names frames the same way.
+    pub fn frames_drawn(&self) -> u64 {
+        self.frames_drawn.get()
+    }
+
+    /// Registers the callback told when a frame of this window reached the
+    /// display (Pleat patch). It replaces the previous one. Platforms without
+    /// presentation feedback (X11, macOS, the web) never call it.
+    pub fn on_frame_presented(&self, callback: impl FnMut(crate::FramePresented) + 'static) {
+        self.platform_window.on_frame_presented(Box::new(callback));
+    }
+
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
@@ -4390,6 +4407,7 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        self.frames_drawn.set(self.frames_drawn.get() + 1);
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(

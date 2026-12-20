@@ -1120,6 +1120,18 @@ pub struct RequestFrameOptions {
     pub signal_source: FrameRequestSource,
 }
 
+/// A drawn frame that reached the display, from the platform's presentation
+/// feedback (Pleat patch): Wayland `wp_presentation`, DXGI frame statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePresented {
+    /// The window's draw that produced the frame: the value of
+    /// [`Window::frames_drawn`](crate::Window::frames_drawn) after it, from 1.
+    pub frame: u64,
+    /// When the frame was presented, on the monotonic clock of
+    /// [`std::time::Instant`].
+    pub presented_at: std::time::Instant,
+}
+
 /// Preserves the first platform frame request time across coalesced notifications.
 ///
 /// Producers may record from a platform thread without waiting for the UI thread.
@@ -1415,6 +1427,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Registers the callback told when a drawn frame reached the display
+    /// (Pleat patch). Platforms without presentation feedback never call it.
+    fn on_frame_presented(&self, _callback: Box<dyn FnMut(FramePresented)>) {}
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

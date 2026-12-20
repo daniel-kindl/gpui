@@ -37,11 +37,11 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    FramePresented, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -62,6 +62,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    frame_presented: Option<Box<dyn FnMut(FramePresented)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +142,9 @@ pub struct WaylandWindowState {
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
+    /// How many times GPUI asked this window to draw (Pleat patch); names
+    /// the frames in `FramePresented`.
+    frames_drawn: u64,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -648,6 +652,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            frames_drawn: 0,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -1021,6 +1026,14 @@ impl WaylandWindowStatePtr {
         }
 
         self.frame_loop.set(FrameLoop::Parked);
+    }
+
+    /// The compositor presented the frame (Pleat patch).
+    pub fn frame_presented(&self, presented: FramePresented) {
+        let mut callbacks = self.callbacks.borrow_mut();
+        if let Some(callback) = callbacks.frame_presented.as_mut() {
+            callback(presented);
+        }
     }
 
     pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
@@ -2061,13 +2074,19 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    fn on_frame_presented(&self, callback: Box<dyn FnMut(FramePresented)>) {
+        self.0.callbacks.borrow_mut().frame_presented = Some(callback);
+    }
+
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
     fn draw(&self, scene: &Scene) {
+        let wants_feedback = self.0.callbacks.borrow().frame_presented.is_some();
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        state.frames_drawn += 1;
         let Some(renderer) = &mut state.renderer else {
             return;
         };
@@ -2099,6 +2118,16 @@ impl PlatformWindow for WaylandWindow {
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
+        }
+        // Pleat patch: ask for presentation feedback on the commit that
+        // carries this frame. The request precedes the renderer's commit on
+        // the same connection, as the frame callback above does.
+        if wants_feedback && let Some(presentation) = &state.globals.presentation {
+            presentation.feedback(
+                &state.surface,
+                &state.globals.qh,
+                (state.surface.id(), state.frames_drawn),
+            );
         }
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
