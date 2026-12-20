@@ -12367,8 +12367,15 @@ mod tests {
             .expect("open the window");
         let platform_window = cx.test_window(window.into());
         platform_window.simulate_active_status_change(true);
-        // Settle: draw whatever the window needs now, so it is clean.
+        // Settle: draw whatever the window needs now, so it is clean and
+        // a normal frame request draws nothing.
         platform_window.simulate_frame_request(RequestFrameOptions::default());
+        for _ in 0..8 {
+            if !platform_window.simulate_scheduled_frame() {
+                break;
+            }
+        }
+        assert!(!platform_window.frame_scheduled());
         let wakes_before = platform_window.frame_wake_count();
         cx.update(|_| {
             platform_window.simulate_frame_request(RequestFrameOptions {
@@ -12377,6 +12384,10 @@ mod tests {
             })
         });
         assert!(platform_window.frame_wake_count() > wakes_before);
+        assert!(!platform_window.frame_scheduled());
+        // The retry is a normal request; the kept force makes it draw.
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert!(platform_window.frame_scheduled());
     }
 
     #[gpui::test]

@@ -180,6 +180,13 @@ impl WindowsWindowInner {
                     | WM_MBUTTONUP
                     | WM_XBUTTONDOWN
                     | WM_XBUTTONUP
+                    | WM_NCLBUTTONDOWN
+                    | WM_NCLBUTTONDBLCLK
+                    | WM_NCRBUTTONDOWN
+                    | WM_NCMBUTTONDOWN
+                    | WM_NCLBUTTONUP
+                    | WM_NCRBUTTONUP
+                    | WM_NCMBUTTONUP
                     | WM_MOUSEWHEEL
                     | WM_MOUSEHWHEEL
             )
