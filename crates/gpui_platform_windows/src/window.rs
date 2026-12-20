@@ -1130,10 +1130,7 @@ impl PlatformWindow for WindowsWindow {
             && wants_feedback
             && let Some(count) = renderer.last_present_count()
         {
-            self.state
-                .pending_presents
-                .borrow_mut()
-                .push_back((count, frame));
+            push_present(&mut self.state.pending_presents.borrow_mut(), count, frame);
         }
     }
 
@@ -1880,6 +1877,16 @@ mod tests {
 
 /// Pleat patch: converts a QPC time to an `Instant` by reading both clocks
 /// now.
+/// Queues a frame's present count (Pleat patch). A count at or below the
+/// last queued one means a new swap chain (device-lost recovery) whose count
+/// starts again: the old counts will never be presented, so they go.
+fn push_present(pending: &mut std::collections::VecDeque<(u32, u64)>, count: u32, frame: u64) {
+    if pending.back().is_some_and(|&(last, _)| last >= count) {
+        pending.clear();
+    }
+    pending.push_back((count, frame));
+}
+
 /// When the present was shown, in QPC ticks (Pleat patch). DXGI times a
 /// sample refresh, which can come after the present's refresh: then the
 /// time goes back one refresh period per refresh in between. Without a
@@ -1930,7 +1937,17 @@ fn refresh_period_qpc() -> Option<i64> {
 
 #[cfg(test)]
 mod presented_qpc_tests {
-    use super::presented_qpc;
+    use super::{presented_qpc, push_present};
+
+    #[test]
+    fn a_new_swap_chain_drops_the_old_counts() {
+        let mut pending = std::collections::VecDeque::new();
+        push_present(&mut pending, 499, 10);
+        push_present(&mut pending, 500, 11);
+        assert_eq!(pending, [(499, 10), (500, 11)]);
+        push_present(&mut pending, 1, 12);
+        assert_eq!(pending, [(1, 12)]);
+    }
 
     #[test]
     fn same_refresh_is_the_sample_time() {
