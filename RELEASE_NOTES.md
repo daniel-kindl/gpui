@@ -44,7 +44,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
-- gpui_platform_windows: Windows repaints a window only when it needs a frame, instead of at every vsync, so an idle window uses no CPU per refresh. (Pleat fork)
+- gpui_platform_windows: Windows repaints a window only when it needs a frame, instead of at every vsync, so idle windows skip repainting. (Pleat fork)
 - gpui_platform_windows: DirectComposition is off by default, which shows a frame one vsync sooner; transparent and blurred window backgrounds need `GPUI_DISABLE_DIRECT_COMPOSITION=0`. (Pleat fork)
 
 ### Fixed
