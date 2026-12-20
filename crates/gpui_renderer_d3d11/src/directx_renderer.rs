@@ -402,15 +402,23 @@ impl D3D11Renderer {
         unsafe { resources.swap_chain.GetLastPresentCount() }.ok()
     }
 
-    /// Pleat patch: the present count of the latest present that reached
-    /// the display, and when it did, in QPC ticks. In the flip model the
-    /// count is the one [`last_present_count`](Self::last_present_count)
-    /// gave after that present.
-    pub fn frame_statistics(&self) -> Option<(u32, i64)> {
+    /// Pleat patch: the frame statistics of the latest present that reached
+    /// the display: its present count, the refresh it was shown at, and a
+    /// sample of the refresh clock (a refresh count and its time in QPC
+    /// ticks), which can be a later refresh than the present's. In the flip
+    /// model the present count is the one
+    /// [`last_present_count`](Self::last_present_count) gave after that
+    /// present.
+    pub fn frame_statistics(&self) -> Option<(u32, u32, u32, i64)> {
         let resources = self.resources.as_ref()?;
         let mut statistics = DXGI_FRAME_STATISTICS::default();
         unsafe { resources.swap_chain.GetFrameStatistics(&mut statistics) }.ok()?;
-        Some((statistics.PresentCount, statistics.SyncQPCTime))
+        Some((
+            statistics.PresentCount,
+            statistics.PresentRefreshCount,
+            statistics.SyncRefreshCount,
+            statistics.SyncQPCTime,
+        ))
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.

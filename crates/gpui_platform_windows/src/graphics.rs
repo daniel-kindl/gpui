@@ -65,7 +65,7 @@ mod unavailable {
             match *self {}
         }
 
-        pub(crate) fn frame_statistics(&self) -> Option<(u32, i64)> {
+        pub(crate) fn frame_statistics(&self) -> Option<(u32, u32, u32, i64)> {
             match *self {}
         }
 

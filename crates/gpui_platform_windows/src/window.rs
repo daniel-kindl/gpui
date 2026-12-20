@@ -128,7 +128,9 @@ impl WindowsWindowState {
         if pending.is_empty() {
             return;
         }
-        let Some((count, qpc)) = self.renderer.borrow().frame_statistics() else {
+        let Some((count, present_refresh, sync_refresh, sync_qpc)) =
+            self.renderer.borrow().frame_statistics()
+        else {
             return;
         };
         let mut presented = None;
@@ -143,6 +145,10 @@ impl WindowsWindowState {
         }
         drop(pending);
         let Some(frame) = presented else {
+            return;
+        };
+        let Some(qpc) = presented_qpc(sync_qpc, sync_refresh, present_refresh, refresh_period_qpc)
+        else {
             return;
         };
         let Some(presented_at) = qpc_instant(qpc) else {
@@ -1874,6 +1880,77 @@ mod tests {
 
 /// Pleat patch: converts a QPC time to an `Instant` by reading both clocks
 /// now.
+/// When the present was shown, in QPC ticks (Pleat patch). DXGI times a
+/// sample refresh, which can come after the present's refresh: then the
+/// time goes back one refresh period per refresh in between. Without a
+/// period, or when the counts are implausible, there is no time.
+fn presented_qpc(
+    sync_qpc: i64,
+    sync_refresh: u32,
+    present_refresh: u32,
+    period: impl FnOnce() -> Option<i64>,
+) -> Option<i64> {
+    // A few refreshes at most: the statistics are read at every vsync.
+    const MAX_REFRESHES_BEHIND: u32 = 8;
+    let behind = sync_refresh.wrapping_sub(present_refresh);
+    if behind == 0 {
+        return Some(sync_qpc);
+    }
+    if behind > MAX_REFRESHES_BEHIND {
+        return None;
+    }
+    let period = period().filter(|&period| period > 0)?;
+    sync_qpc.checked_sub(period.checked_mul(i64::from(behind))?)
+}
+
+/// The display's refresh period in QPC ticks, from its refresh rate.
+fn refresh_period_qpc() -> Option<i64> {
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows::Win32::System::Performance::QueryPerformanceFrequency;
+    let mut timing_info = DWM_TIMING_INFO {
+        cbSize: u32::try_from(std::mem::size_of::<DWM_TIMING_INFO>()).ok()?,
+        ..Default::default()
+    };
+    let mut frequency = 0;
+    unsafe {
+        DwmGetCompositionTimingInfo(HWND::default(), &mut timing_info).ok()?;
+        QueryPerformanceFrequency(&mut frequency).ok()?;
+    }
+    // qpcRefreshPeriod can be implausibly small (see vsync.rs), the refresh
+    // rate is not.
+    let rate = timing_info.rateRefresh;
+    if rate.uiNumerator == 0 {
+        return None;
+    }
+    i64::try_from(
+        i128::from(frequency) * i128::from(rate.uiDenominator) / i128::from(rate.uiNumerator),
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod presented_qpc_tests {
+    use super::presented_qpc;
+
+    #[test]
+    fn same_refresh_is_the_sample_time() {
+        assert_eq!(presented_qpc(1_000, 7, 7, || None), Some(1_000));
+    }
+
+    #[test]
+    fn later_sample_goes_back_one_period_per_refresh() {
+        assert_eq!(presented_qpc(1_000, 9, 7, || Some(100)), Some(800));
+        assert_eq!(presented_qpc(1_000, 1, u32::MAX, || Some(100)), Some(800));
+    }
+
+    #[test]
+    fn no_time_without_a_period_or_with_implausible_counts() {
+        assert_eq!(presented_qpc(1_000, 9, 7, || None), None);
+        assert_eq!(presented_qpc(1_000, 9, 7, || Some(0)), None);
+        assert_eq!(presented_qpc(1_000, 7, 9, || Some(100)), None);
+    }
+}
+
 fn qpc_instant(qpc: i64) -> Option<std::time::Instant> {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let instant_now = std::time::Instant::now();

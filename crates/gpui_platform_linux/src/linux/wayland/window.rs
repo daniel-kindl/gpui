@@ -557,6 +557,9 @@ pub struct WaylandWindowStatePtr {
     /// Pleat patch: told when a frame is presented. Apart from `callbacks`,
     /// which the frame request holds while GPUI draws.
     frame_presented: Rc<RefCell<Option<Box<dyn FnMut(FramePresented)>>>>,
+    /// Draws that asked for presentation feedback but failed: their commit
+    /// carries no new buffer, so their feedback must not be reported.
+    failed_feedback: Rc<RefCell<Vec<u64>>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
 }
@@ -734,6 +737,36 @@ impl PresentationState {
     }
 }
 
+/// Whether the feedback for `frame` is reported (Pleat patch): not when its
+/// draw failed. Feedback arrives in commit order, so the failed draws up to
+/// `frame` are settled and dropped.
+fn keep_feedback(failed: &mut Vec<u64>, frame: u64) -> bool {
+    let keep = !failed.contains(&frame);
+    failed.retain(|&failed_frame| failed_frame > frame);
+    keep
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::keep_feedback;
+
+    #[test]
+    fn a_failed_draw_gets_no_feedback_and_its_retry_does() {
+        let mut failed = vec![3];
+        assert!(keep_feedback(&mut failed, 2));
+        assert!(!keep_feedback(&mut failed, 3));
+        assert!(keep_feedback(&mut failed, 4));
+        assert!(failed.is_empty());
+    }
+
+    #[test]
+    fn a_later_presentation_drops_older_failed_draws() {
+        let mut failed = vec![3, 7];
+        assert!(keep_feedback(&mut failed, 5));
+        assert_eq!(failed, [7]);
+    }
+}
+
 #[cfg(test)]
 mod presentation_state_tests {
     use super::PresentationState;
@@ -901,6 +934,7 @@ impl WaylandWindow {
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_presented: Rc::new(RefCell::new(None)),
+            failed_feedback: Rc::new(RefCell::new(Vec::new())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         });
@@ -1033,6 +1067,9 @@ impl WaylandWindowStatePtr {
 
     /// The compositor presented the frame (Pleat patch).
     pub fn frame_presented(&self, presented: FramePresented) {
+        if !keep_feedback(&mut self.failed_feedback.borrow_mut(), presented.frame) {
+            return;
+        }
         if let Some(callback) = self.frame_presented.borrow_mut().as_mut() {
             callback(presented);
         }
@@ -2135,6 +2172,9 @@ impl PlatformWindow for WaylandWindow {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
+            if wants_feedback && state.globals.presentation.is_some() {
+                self.0.failed_feedback.borrow_mut().push(state.frames_drawn);
+            }
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
