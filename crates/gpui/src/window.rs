@@ -2254,6 +2254,14 @@ impl Window {
                         )
                     })
                     .log_err();
+                // Pleat patch: the window cannot be updated, e.g. a frame
+                // requested while the app is busy (a nested input message on
+                // Windows). Keep the request's demand and ask again.
+                if power_state.is_none() {
+                    deferred_force_render |= force_render;
+                    invalidator.wake_platform();
+                    return;
+                }
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
@@ -12345,6 +12353,30 @@ mod tests {
         assert!(platform_window.frame_wake_count() > wakes_before);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         assert!(callback_ran.get());
+    }
+
+    #[gpui::test]
+    fn test_forced_frame_requested_while_the_app_is_busy_is_requested_again(
+        cx: &mut TestAppContext,
+    ) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+            .expect("open the window");
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        // Settle: draw whatever the window needs now, so it is clean.
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        let wakes_before = platform_window.frame_wake_count();
+        cx.update(|_| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                force_render: true,
+                ..Default::default()
+            })
+        });
+        assert!(platform_window.frame_wake_count() > wakes_before);
     }
 
     #[gpui::test]

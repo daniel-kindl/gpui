@@ -178,6 +178,8 @@ impl WindowsWindowInner {
                     | WM_LBUTTONUP
                     | WM_RBUTTONUP
                     | WM_MBUTTONUP
+                    | WM_XBUTTONDOWN
+                    | WM_XBUTTONUP
                     | WM_MOUSEWHEEL
                     | WM_MOUSEHWHEEL
             )
