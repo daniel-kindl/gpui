@@ -62,7 +62,6 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
-    frame_presented: Option<Box<dyn FnMut(FramePresented)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -555,6 +554,9 @@ impl WaylandSurfaceState {
 pub struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<RefCell<Callbacks>>,
+    /// Pleat patch: told when a frame is presented. Apart from `callbacks`,
+    /// which the frame request holds while GPUI draws.
+    frame_presented: Rc<RefCell<Option<Box<dyn FnMut(FramePresented)>>>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
 }
@@ -898,6 +900,7 @@ impl WaylandWindow {
                 parent,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            frame_presented: Rc::new(RefCell::new(None)),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         });
@@ -1030,8 +1033,7 @@ impl WaylandWindowStatePtr {
 
     /// The compositor presented the frame (Pleat patch).
     pub fn frame_presented(&self, presented: FramePresented) {
-        let mut callbacks = self.callbacks.borrow_mut();
-        if let Some(callback) = callbacks.frame_presented.as_mut() {
+        if let Some(callback) = self.frame_presented.borrow_mut().as_mut() {
             callback(presented);
         }
     }
@@ -2075,7 +2077,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn on_frame_presented(&self, callback: Box<dyn FnMut(FramePresented)>) {
-        self.0.callbacks.borrow_mut().frame_presented = Some(callback);
+        *self.0.frame_presented.borrow_mut() = Some(callback);
     }
 
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
@@ -2083,7 +2085,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        let wants_feedback = self.0.callbacks.borrow().frame_presented.is_some();
+        let wants_feedback = self.0.frame_presented.borrow().is_some();
         let mut state = self.borrow_mut();
         let state = &mut *state;
         state.frames_drawn += 1;
