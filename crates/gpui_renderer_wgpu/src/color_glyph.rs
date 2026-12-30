@@ -82,8 +82,8 @@ pub(crate) fn render(
         }
     };
 
-    let (left, top) = (bounds.left.floor(), bounds.top.floor());
-    let (width, height) = (bounds.right.ceil() - left, bounds.bottom.ceil() - top);
+    let (left, top) = (bounds.left, bounds.top);
+    let (width, height) = (bounds.right - left, bounds.bottom - top);
     if !(1.0..=MAX_SIDE).contains(&width) || !(1.0..=MAX_SIDE).contains(&height) {
         return None;
     }
@@ -236,7 +236,8 @@ impl<'a> Visits<'a> {
     }
 }
 
-/// A part of the image, in pixels.
+/// A part of the image, in whole pixels. Two shapes that only touch can still share a pixel
+/// that both cover in part.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Area {
     left: f32,
@@ -249,10 +250,10 @@ impl Area {
     fn of(path: Option<&Path>, transform: tiny_skia::Transform) -> Option<Self> {
         let bounds = path?.clone().transform(transform)?.bounds();
         Some(Self {
-            left: bounds.left(),
-            top: bounds.top(),
-            right: bounds.right(),
-            bottom: bounds.bottom(),
+            left: bounds.left().floor(),
+            top: bounds.top().floor(),
+            right: bounds.right().ceil(),
+            bottom: bounds.bottom().ceil(),
         })
     }
 
@@ -1079,6 +1080,14 @@ mod tests {
             (100, 50)
         );
         assert_pixel(&composed, 25, 50, GREEN);
+    }
+
+    #[test]
+    fn keeps_a_pixel_that_two_shapes_share() {
+        // One ends and the other begins in the middle of pixel 50, so each covers half.
+        let shared = image('S');
+        assert_eq!((shared.placement.left, shared.placement.width), (50, 1));
+        assert_pixel(&shared, 0, 50, [0, 255, 0, 64]);
     }
 
     #[test]

@@ -163,6 +163,10 @@ GLYPHS = {
     ),
     # Green up to the middle of a pixel, through two layers.
     "R": fill("half", composite(CompositeMode.SRC, solid(GREEN), solid(RED))),
+    # A thin green line where two shapes share an edge in the middle of a pixel.
+    "S": composite(
+        CompositeMode.SRC_IN, fill("rest", solid(GREEN)), fill("half", solid(RED))
+    ),
 }
 
 LEVELS = {
@@ -178,6 +182,7 @@ SHAPES = {
     "all": (0, 0, 1000, 1000),
     "left": (0, 0, 500, 1000),
     "half": (0, 0, 505, 1000),
+    "rest": (505, 0, 1000, 1000),
     "topLeft": (0, 500, 500, 1000),
     "topRight": (500, 500, 1000, 1000),
     "bottomLeft": (0, 0, 500, 500),
@@ -219,12 +224,12 @@ def main():
     builder.font["CPAL"] = buildCPAL(
         [[(1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)]]
     )
-    # The size of "B", "M" and "Q" comes from what they draw.
+    # The size of these comes from what they draw.
     builder.font["COLR"] = buildCOLR(
         GLYPHS | LEVELS,
         version=1,
         glyphMap=builder.font.getReverseGlyphMap(),
-        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name not in "BMQ"},
+        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name not in "BMQS"},
     )
     builder.save(OUT)
 
