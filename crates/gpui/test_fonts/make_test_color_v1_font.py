@@ -161,6 +161,8 @@ GLYPHS = {
     "Q": composite(
         CompositeMode.SRC_IN, solid(GREEN), translate(fill("left", solid(RED)), 1000)
     ),
+    # Green up to the middle of a pixel, through two layers.
+    "R": fill("half", composite(CompositeMode.SRC, solid(GREEN), solid(RED))),
 }
 
 LEVELS = {
@@ -175,6 +177,7 @@ LEVELS = {
 SHAPES = {
     "all": (0, 0, 1000, 1000),
     "left": (0, 0, 500, 1000),
+    "half": (0, 0, 505, 1000),
     "topLeft": (0, 500, 500, 1000),
     "topRight": (500, 500, 1000, 1000),
     "bottomLeft": (0, 0, 500, 500),

@@ -98,8 +98,8 @@ pub(crate) fn render(
         outlines: font.outline_glyphs(),
         palette: palettes.get(0),
         transforms: vec![transform.post_translate(-left, -top)],
-        clips: Vec::new(),
         layers: vec![Layer {
+            clips: Vec::new(),
             pixmap: Pixmap::new(width as u32, height as u32)?,
             blend_mode: BlendMode::SourceOver,
         }],
@@ -399,6 +399,10 @@ fn outline(outlines: &OutlineGlyphCollection<'_>, glyph_id: GlyphId) -> Option<P
 
 struct Layer {
     pixmap: Pixmap,
+    /// The clips since the layer began, each one with all the ones below it in it. The ones
+    /// from before count once, when the layer goes onto the one below it. Otherwise they
+    /// would make a soft edge thinner with each layer.
+    clips: Vec<Mask>,
     /// How the layer goes onto the one below it.
     blend_mode: BlendMode,
 }
@@ -408,8 +412,6 @@ struct Painter<'a> {
     palette: Option<skrifa::color::ColorPalette<'a>>,
     /// Each one maps font units to pixels, with all the ones below it in it.
     transforms: Vec<tiny_skia::Transform>,
-    /// Each one has all the ones below it in it.
-    clips: Vec<Mask>,
     /// The first one is the image.
     layers: Vec<Layer>,
     /// The glyph needs too much memory, so nothing more is drawn. Skrifa cannot be
@@ -428,7 +430,8 @@ impl Painter<'_> {
         let (width, height) = (image.width(), image.height());
         let pixels = width as usize * height as usize;
         // A layer has four bytes for each pixel, and a clip one.
-        let bytes = (self.layers.len() * 4 + self.clips.len() + 4) * pixels;
+        let clips: usize = self.layers.iter().map(|layer| layer.clips.len()).sum();
+        let bytes = (self.layers.len() * 4 + clips + 4) * pixels;
         self.has_failed |= bytes > MAX_BYTES;
         (!self.has_failed).then_some((width, height))
     }
@@ -442,16 +445,19 @@ impl Painter<'_> {
             self.has_failed = true;
             return;
         };
+        let transform = self.transform();
+        let Some(layer) = self.layers.last_mut() else {
+            return;
+        };
         if let Some(path) = path {
-            let transform = self.transform();
             mask.fill_path(path, FillRule::Winding, true, transform);
-            if let Some(below) = self.clips.last() {
+            if let Some(below) = layer.clips.last() {
                 for (value, below) in mask.data_mut().iter_mut().zip(below.data()) {
                     *value = (u16::from(*value) * u16::from(*below) / 255) as u8;
                 }
             }
         }
-        self.clips.push(mask);
+        layer.clips.push(mask);
     }
 
     fn color(&self, palette_index: u16, alpha: f32) -> Color {
@@ -554,7 +560,7 @@ impl Painter<'_> {
                 ..PixmapPaint::default()
             },
             tiny_skia::Transform::identity(),
-            self.clips.last(),
+            below.clips.last(),
         );
     }
 }
@@ -579,7 +585,9 @@ impl ColorPainter for Painter<'_> {
     }
 
     fn pop_clip(&mut self) {
-        self.clips.pop();
+        if let Some(layer) = self.layers.last_mut() {
+            layer.clips.pop();
+        }
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
@@ -601,7 +609,7 @@ impl ColorPainter for Painter<'_> {
                     ..Paint::default()
                 },
                 tiny_skia::Transform::identity(),
-                self.clips.last(),
+                layer.clips.last(),
             );
         }
     }
@@ -638,7 +646,7 @@ impl ColorPainter for Painter<'_> {
                 },
                 FillRule::Winding,
                 tiny_skia::Transform::identity(),
-                self.clips.last(),
+                layer.clips.last(),
             );
         }
     }
@@ -653,6 +661,7 @@ impl ColorPainter for Painter<'_> {
         };
         self.layers.push(Layer {
             pixmap,
+            clips: Vec::new(),
             blend_mode: blend_mode(composite_mode),
         });
     }
@@ -957,6 +966,12 @@ mod tests {
         let composed = image('E');
         assert_pixel(&composed, 25, 50, RED);
         assert_pixel(&composed, 75, 50, EMPTY);
+
+        // The edge is in the middle of a pixel, and the layers do not make it thinner.
+        let soft = image('R');
+        assert_pixel(&soft, 49, 50, GREEN);
+        assert_pixel(&soft, 50, 50, [0, 255, 0, 128]);
+        assert_pixel(&soft, 51, 50, EMPTY);
 
         let moved = image('F');
         assert_pixel(&moved, 25, 50, EMPTY);
