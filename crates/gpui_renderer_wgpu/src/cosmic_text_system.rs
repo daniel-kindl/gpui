@@ -10,6 +10,7 @@ use gpui::{
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
+use crate::color_glyph;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use parking_lot::RwLock;
@@ -526,6 +527,18 @@ impl CosmicTextSystemState {
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
 
+        let glyph_id: u16 = params.glyph_id.0.try_into()?;
+        if params.is_emoji
+            && let Some(image) = color_glyph::render(
+                &font_ref,
+                glyph_id,
+                pixel_size * params.scale_factor,
+                subpixel_offset,
+            )
+        {
+            return Ok(Some(image));
+        }
+
         let mut scaler = self
             .swash_scale_context
             .builder(font_ref)
@@ -553,7 +566,6 @@ impl CosmicTextSystemState {
             renderer.format(Format::Alpha).offset(subpixel_offset);
         }
 
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
         Ok(renderer.render(&mut scaler, glyph_id))
     }
 
@@ -1224,6 +1236,33 @@ mod tests {
             Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
         ])?;
         assert_eq!(text_system.all_font_names(), ["IBM Plex Sans", "Lilex"]);
+        Ok(())
+    }
+
+    #[test]
+    fn color_glyphs_of_version_1_have_an_image() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiTestColorV1");
+        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestColorV1.ttf"
+        ))])?;
+        let font_id = text_system.font_id(&gpui::font("GpuiTestColorV1"))?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: text_system
+                .glyph_for_char(font_id, 'A')
+                .context("the font has an A")?,
+            font_size: gpui::px(16.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = text_system.glyph_raster_bounds(&params)?;
+        assert_eq!(bounds.size, size(DevicePixels(32), DevicePixels(32)));
+        let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+        // The top left is red, in BGRA.
+        assert_eq!(pixels[(8 * 32 + 8) * 4..][..4], [0, 0, 255, 255]);
         Ok(())
     }
 

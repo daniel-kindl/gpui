@@ -53,6 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_renderer_wgpu: Emoji of fonts that have only `COLR` version 1 glyphs, such as Noto Color Emoji on Fedora, are drawn instead of an empty gap. (Pleat fork)
 - gpui: A frame request skipped because another window was drawing wakes the platform, so it is requested again. (Pleat fork)
 - gpui: A frame requested while the app is busy keeps its next-frame callbacks for the next frame instead of dropping them. (Pleat fork)
 
