@@ -71,14 +71,13 @@ pub(crate) fn render(
                 outlines: font.outline_glyphs(),
                 transforms: vec![transform],
                 clips: Vec::new(),
-                painted: None,
-                is_unbounded: false,
+                layers: vec![(CompositeMode::SrcOver, Extent::Nothing)],
             };
             glyph.paint(LocationRef::default(), &mut measure).ok()?;
-            if measure.is_unbounded {
-                Area::of(rect_path(metrics.bounds?).as_ref(), transform)?
-            } else {
-                measure.painted?
+            match measure.layers.first()?.1 {
+                Extent::Nothing => return None,
+                Extent::Within(area) => area,
+                Extent::Everything => Area::of(rect_path(metrics.bounds?).as_ref(), transform)?,
             }
         }
     };
@@ -238,7 +237,7 @@ impl<'a> Visits<'a> {
 }
 
 /// A part of the image, in pixels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Area {
     left: f32,
     top: f32,
@@ -277,25 +276,64 @@ impl Area {
     }
 }
 
+/// What a part of a glyph draws on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Extent {
+    Nothing,
+    Within(Area),
+    Everything,
+}
+
+impl Extent {
+    fn intersection(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, _) | (_, Self::Nothing) => Self::Nothing,
+            (Self::Everything, extent) | (extent, Self::Everything) => extent,
+            (Self::Within(one), Self::Within(other)) => {
+                one.intersection(other).map_or(Self::Nothing, Self::Within)
+            }
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, extent) | (extent, Self::Nothing) => extent,
+            (Self::Everything, _) | (_, Self::Everything) => Self::Everything,
+            (Self::Within(one), Self::Within(other)) => Self::Within(one.union(other)),
+        }
+    }
+
+    /// What is left after `source` goes onto this one.
+    fn compose(self, source: Self, mode: CompositeMode) -> Self {
+        match mode {
+            CompositeMode::Clear => Self::Nothing,
+            CompositeMode::Src | CompositeMode::SrcOut | CompositeMode::DestAtop => source,
+            CompositeMode::Dest | CompositeMode::DestOut | CompositeMode::SrcAtop => self,
+            CompositeMode::SrcIn | CompositeMode::DestIn => self.intersection(source),
+            _ => self.union(source),
+        }
+    }
+}
+
 /// Finds what a glyph without a clip box draws on.
 struct Measure<'a> {
     outlines: OutlineGlyphCollection<'a>,
     transforms: Vec<tiny_skia::Transform>,
-    /// Each one has all the ones below it in it. `None` lets nothing through.
-    clips: Vec<Option<Area>>,
-    painted: Option<Area>,
-    is_unbounded: bool,
+    /// Each one has all the ones below it in it.
+    clips: Vec<Extent>,
+    /// The first one is the image.
+    layers: Vec<(CompositeMode, Extent)>,
 }
 
 impl Measure<'_> {
     fn push_clip(&mut self, path: Option<&Path>) {
-        let area = Area::of(path, self.transforms.last().copied().unwrap_or_default());
-        self.clips.push(match self.clips.last() {
-            Some(below) => area
-                .zip(*below)
-                .and_then(|(area, below)| area.intersection(below)),
-            None => area,
-        });
+        let transform = self.transforms.last().copied().unwrap_or_default();
+        let clip = Area::of(path, transform).map_or(Extent::Nothing, Extent::Within);
+        self.clips.push(clip.intersection(self.clip()));
+    }
+
+    fn clip(&self) -> Extent {
+        self.clips.last().copied().unwrap_or(Extent::Everything)
     }
 }
 
@@ -323,16 +361,24 @@ impl ColorPainter for Measure<'_> {
     }
 
     fn fill(&mut self, _: Brush<'_>) {
-        match self.clips.last() {
-            Some(Some(area)) => {
-                self.painted = Some(self.painted.map_or(*area, |painted| painted.union(*area)));
-            }
-            Some(None) => {}
-            None => self.is_unbounded = true,
+        let clip = self.clip();
+        if let Some((_, extent)) = self.layers.last_mut() {
+            *extent = extent.union(clip);
         }
     }
 
-    fn push_layer(&mut self, _: CompositeMode) {}
+    fn push_layer(&mut self, mode: CompositeMode) {
+        self.layers.push((mode, Extent::Nothing));
+    }
+
+    fn pop_layer(&mut self) {
+        if self.layers.len() > 1
+            && let Some((mode, source)) = self.layers.pop()
+            && let Some((_, below)) = self.layers.last_mut()
+        {
+            *below = below.compose(source, mode);
+        }
+    }
 }
 
 fn rect_path(rect: BoundingBox) -> Option<Path> {
@@ -677,8 +723,8 @@ fn without_negative_radii(
         Extend::Repeat => 1.0,
         Extend::Reflect => 2.0,
         _ => {
-            let color = color_at(stops, zero)?;
             return Some(if growth > 0.0 {
+                let color = color_at(stops, zero, |stop| stop.0 <= zero)?;
                 // The line begins at the circle with no radius. If that is after the last
                 // stop, only the last color is left.
                 let last = zero.max(0.0) + 1.0;
@@ -693,6 +739,7 @@ fn without_negative_radii(
                 }
                 (circle_at(zero), circle_at(last))
             } else {
+                let color = color_at(stops, zero, |stop| stop.0 < zero)?;
                 let first = if zero > 0.0 { 0.0 } else { zero - 1.0 };
                 stops.retain(|stop| stop.0 < zero);
                 for stop in stops.iter_mut() {
@@ -714,8 +761,10 @@ fn without_negative_radii(
     Some((circle_at(shift), circle_at(shift + 1.0)))
 }
 
-fn color_at(stops: &[Stop], position: f32) -> Option<Color> {
-    let after = stops.partition_point(|stop| stop.0 <= position);
+/// The color between the last stop that `is_before` and the next one. If several stops are at
+/// `position`, `is_before` says which side of them counts.
+fn color_at(stops: &[Stop], position: f32, is_before: impl Fn(&Stop) -> bool) -> Option<Color> {
+    let after = stops.partition_point(is_before);
     let (Some(from), Some(to)) = (after.checked_sub(1).map(|ix| stops[ix]), stops.get(after))
     else {
         return stops.get(after).or(stops.last()).map(|stop| stop.1);
@@ -974,6 +1023,22 @@ mod tests {
             assert_eq!(stops, line());
         }
 
+        // Two stops at the place of the cut: the color on the side that stays counts.
+        let hard = || {
+            vec![
+                (0.0, color(1.0)),
+                (0.5, color(1.0)),
+                (0.5, color(0.0)),
+                (1.0, color(0.0)),
+            ]
+        };
+        let mut stops = hard();
+        without_negative_radii(circles.0, circles.1, &mut stops, Extend::Pad).unwrap();
+        assert_eq!(stops, [(0.0, color(1.0)), (1.0, color(1.0))]);
+        let mut stops = hard();
+        without_negative_radii((at(0.0), -5.0), (at(10.0), 5.0), &mut stops, Extend::Pad).unwrap();
+        assert_eq!(stops, [(0.0, color(0.0)), (1.0, color(0.0))]);
+
         // Before the first stop there is only its color.
         let mut stops = line();
         let below =
@@ -991,6 +1056,51 @@ mod tests {
         let moved = image('M');
         assert_eq!((moved.placement.left, moved.placement.width), (100, 50));
         assert_pixel(&moved, 25, 50, GREEN);
+
+        // Its source has no bounds, but it shows only where the backdrop is.
+        let composed = image('Q');
+        assert_eq!(
+            (composed.placement.left, composed.placement.width),
+            (100, 50)
+        );
+        assert_pixel(&composed, 25, 50, GREEN);
+    }
+
+    #[test]
+    fn measures_each_kind_of_composition() {
+        let area = |left, right| {
+            Extent::Within(Area {
+                left,
+                top: 0.0,
+                right,
+                bottom: 1.0,
+            })
+        };
+        let (backdrop, source) = (area(0.0, 2.0), area(1.0, 3.0));
+        for (mode, expected) in [
+            (CompositeMode::Clear, Extent::Nothing),
+            (CompositeMode::Src, source),
+            (CompositeMode::SrcOut, source),
+            (CompositeMode::DestAtop, source),
+            (CompositeMode::Dest, backdrop),
+            (CompositeMode::DestOut, backdrop),
+            (CompositeMode::SrcAtop, backdrop),
+            (CompositeMode::SrcIn, area(1.0, 2.0)),
+            (CompositeMode::DestIn, area(1.0, 2.0)),
+            (CompositeMode::SrcOver, area(0.0, 3.0)),
+            (CompositeMode::Xor, area(0.0, 3.0)),
+            (CompositeMode::Multiply, area(0.0, 3.0)),
+        ] {
+            assert_eq!(backdrop.compose(source, mode), expected, "{mode:?}");
+        }
+        assert_eq!(
+            backdrop.compose(Extent::Everything, CompositeMode::SrcOver),
+            Extent::Everything
+        );
+        assert_eq!(
+            backdrop.compose(area(5.0, 6.0), CompositeMode::SrcIn),
+            Extent::Nothing
+        );
     }
 
     #[test]

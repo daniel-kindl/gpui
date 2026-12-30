@@ -157,6 +157,10 @@ GLYPHS = {
         lambda paint: composite(CompositeMode.SRC_OVER, paint, fill("all", solid(RED))),
         fill("all", solid(GREEN)),
     ),
+    # The same as "M", through a source that has no bounds.
+    "Q": composite(
+        CompositeMode.SRC_IN, solid(GREEN), translate(fill("left", solid(RED)), 1000)
+    ),
 }
 
 LEVELS = {
@@ -212,12 +216,12 @@ def main():
     builder.font["CPAL"] = buildCPAL(
         [[(1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)]]
     )
-    # The size of "B" and "M" comes from what they draw.
+    # The size of "B", "M" and "Q" comes from what they draw.
     builder.font["COLR"] = buildCOLR(
         GLYPHS | LEVELS,
         version=1,
         glyphMap=builder.font.getReverseGlyphMap(),
-        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name not in "BM"},
+        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name not in "BMQ"},
     )
     builder.save(OUT)
 
