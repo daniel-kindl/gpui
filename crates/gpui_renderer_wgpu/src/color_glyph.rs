@@ -477,6 +477,9 @@ impl Painter<'_> {
         color
     }
 
+    /// The specification asks for gradients and composition in linear light with
+    /// premultiplied alpha. Chromium and Pango use the sRGB values as they are and straight
+    /// alpha, like `tiny_skia`, and fonts are drawn to look right there. So this does too.
     fn stops(&self, stops: &[ColorStop]) -> Vec<Stop> {
         stops
             .iter()
