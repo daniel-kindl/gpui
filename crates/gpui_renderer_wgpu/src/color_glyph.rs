@@ -4,13 +4,18 @@
 //! such a glyph would be an empty gap. This can go when Swash draws version 1:
 //! <https://github.com/zed-industries/gpui/issues/86>.
 
+use gpui_util::collections::FxHashMap;
 use skrifa::{
     FontRef, GlyphId, MetadataProvider as _,
     color::{Brush, ColorGlyphFormat, ColorPainter, ColorStop, CompositeMode, Extend, Transform},
     instance::{LocationRef, Size},
     metrics::BoundingBox,
     outline::{DrawSettings, OutlineGlyphCollection, OutlinePen},
-    raw::types::Point as FontPoint,
+    raw::{
+        TableProvider as _,
+        tables::colr::{Colr, Paint as FontPaint},
+        types::Point as FontPoint,
+    },
 };
 use swash::{
     scale::image::{Content, Image},
@@ -27,6 +32,15 @@ const FOREGROUND: u16 = 0xffff;
 const FOREGROUND_COLOR: [u8; 4] = [128, 128, 128, 255];
 /// The largest side of a glyph image. A font can state any size for its glyphs.
 const MAX_SIDE: f32 = 4096.0;
+/// The most paints and color stops that drawing one glyph may visit. Noto Color
+/// Emoji needs up to 9,990.
+const MAX_VISITS: u64 = 1 << 16;
+/// The most pixels that drawing one glyph may touch, if each visit touches the image.
+const MAX_PIXEL_VISITS: u64 = 1 << 30;
+/// The most memory for the layers and clips of one glyph at one time.
+const MAX_BYTES: usize = 128 << 20;
+/// Skrifa stops at this depth too.
+const MAX_DEPTH: usize = 64;
 
 /// Draws a glyph at `pixels_per_em`, moved by `offset` pixels.
 ///
@@ -46,18 +60,37 @@ pub(crate) fn render(
     if metrics.units_per_em == 0 {
         return None;
     }
+    let visits = Visits::of_glyph(&font, GlyphId::from(glyph_id))?;
     let scale = pixels_per_em / f32::from(metrics.units_per_em);
-    let bounds = glyph
-        .bounding_box(LocationRef::default(), Size::unscaled())
-        .or(metrics.bounds)?;
-
     // The y axis of a font points up, and the one of an image down.
-    let left = (bounds.x_min * scale + offset.x).floor();
-    let right = (bounds.x_max * scale + offset.x).ceil();
-    let top = (-bounds.y_max * scale + offset.y).floor();
-    let bottom = (-bounds.y_min * scale + offset.y).ceil();
-    let (width, height) = (right - left, bottom - top);
+    let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, -scale, offset.x, offset.y);
+    let bounds = match glyph.bounding_box(LocationRef::default(), Size::unscaled()) {
+        Some(clip_box) => Area::of(rect_path(clip_box).as_ref(), transform)?,
+        None => {
+            let mut measure = Measure {
+                outlines: font.outline_glyphs(),
+                transforms: vec![transform],
+                clips: Vec::new(),
+                painted: None,
+                is_unbounded: false,
+            };
+            glyph.paint(LocationRef::default(), &mut measure).ok()?;
+            if measure.is_unbounded {
+                Area::of(rect_path(metrics.bounds?).as_ref(), transform)?
+            } else {
+                measure.painted?
+            }
+        }
+    };
+
+    let (left, top) = (bounds.left.floor(), bounds.top.floor());
+    let (width, height) = (bounds.right.ceil() - left, bounds.bottom.ceil() - top);
     if !(1.0..=MAX_SIDE).contains(&width) || !(1.0..=MAX_SIDE).contains(&height) {
+        return None;
+    }
+    let pixels = width as u64 * height as u64;
+    if visits.saturating_mul(pixels) > MAX_PIXEL_VISITS {
+        log::warn!("color glyph {glyph_id} is too complex for {width}x{height} pixels");
         return None;
     }
 
@@ -65,22 +98,20 @@ pub(crate) fn render(
     let mut painter = Painter {
         outlines: font.outline_glyphs(),
         palette: palettes.get(0),
-        transforms: vec![tiny_skia::Transform::from_row(
-            scale,
-            0.0,
-            0.0,
-            -scale,
-            offset.x - left,
-            offset.y - top,
-        )],
+        transforms: vec![transform.post_translate(-left, -top)],
         clips: Vec::new(),
         layers: vec![Layer {
             pixmap: Pixmap::new(width as u32, height as u32)?,
             blend_mode: BlendMode::SourceOver,
         }],
+        has_failed: false,
     };
     if let Err(error) = glyph.paint(LocationRef::default(), &mut painter) {
         log::warn!("cannot draw color glyph {glyph_id}: {error}");
+        return None;
+    }
+    if painter.has_failed {
+        log::warn!("color glyph {glyph_id} needs too much memory");
         return None;
     }
 
@@ -113,6 +144,213 @@ fn face_index(data: &[u8], offset: u32) -> Option<u32> {
     (0..number(8)?).find(|&index| number(12 + 4 * index as usize) == Some(offset))
 }
 
+/// Counts what drawing a glyph visits. The paints of a glyph can share their children, so
+/// a small font can ask for endless work, and Skrifa limits only the depth.
+struct Visits<'a> {
+    colr: Colr<'a>,
+    known: FxHashMap<usize, u64>,
+}
+
+impl<'a> Visits<'a> {
+    /// Returns `None` for more than `MAX_VISITS`, and for paints that cannot be read.
+    fn of_glyph(font: &FontRef<'a>, glyph_id: GlyphId) -> Option<u64> {
+        let colr = font.colr().ok()?;
+        let (paint, _) = colr.v1_base_glyph(glyph_id).ok()??;
+        let mut visits = Visits {
+            colr,
+            known: FxHashMap::default(),
+        };
+        visits.of(&paint, 0)
+    }
+
+    fn of(&mut self, paint: &FontPaint<'a>, depth: usize) -> Option<u64> {
+        // A cycle ends here too.
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let id = paint.offset_data().as_ref().as_ptr() as usize;
+        if let Some(&visits) = self.known.get(&id) {
+            return Some(visits);
+        }
+        let depth = depth + 1;
+        let children = match paint {
+            FontPaint::ColrLayers(layers) => {
+                let first = layers.first_layer_index() as usize;
+                let mut visits = 0;
+                for index in first..first.checked_add(usize::from(layers.num_layers()))? {
+                    let (layer, _) = self.colr.v1_layer(index).ok()?;
+                    visits += self.of(&layer, depth)?;
+                    if visits > MAX_VISITS {
+                        return None;
+                    }
+                }
+                visits
+            }
+            FontPaint::Solid(_) | FontPaint::VarSolid(_) => 0,
+            FontPaint::LinearGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            FontPaint::VarLinearGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            FontPaint::RadialGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            FontPaint::VarRadialGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            FontPaint::SweepGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            FontPaint::VarSweepGradient(paint) => paint.color_line().ok()?.num_stops().into(),
+            // Skrifa first tries to draw the glyph and its paint in one step, and visits
+            // the paint again if that is not possible.
+            FontPaint::Glyph(paint) => 2 * self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::ColrGlyph(paint) => {
+                let glyph_id = GlyphId::from(paint.glyph_id());
+                let (paint, _) = self.colr.v1_base_glyph(glyph_id).ok()??;
+                self.of(&paint, depth)?
+            }
+            FontPaint::Transform(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarTransform(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::Translate(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarTranslate(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::Scale(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarScale(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::ScaleAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarScaleAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::ScaleUniform(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarScaleUniform(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::ScaleUniformAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarScaleUniformAroundCenter(paint) => {
+                self.of(&paint.paint().ok()?, depth)?
+            }
+            FontPaint::Rotate(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarRotate(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::RotateAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarRotateAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::Skew(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarSkew(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::SkewAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::VarSkewAroundCenter(paint) => self.of(&paint.paint().ok()?, depth)?,
+            FontPaint::Composite(paint) => {
+                self.of(&paint.backdrop_paint().ok()?, depth)?
+                    + self.of(&paint.source_paint().ok()?, depth)?
+            }
+        };
+        let visits = children + 1;
+        if visits > MAX_VISITS {
+            return None;
+        }
+        self.known.insert(id, visits);
+        Some(visits)
+    }
+}
+
+/// A part of the image, in pixels.
+#[derive(Clone, Copy)]
+struct Area {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Area {
+    fn of(path: Option<&Path>, transform: tiny_skia::Transform) -> Option<Self> {
+        let bounds = path?.clone().transform(transform)?.bounds();
+        Some(Self {
+            left: bounds.left(),
+            top: bounds.top(),
+            right: bounds.right(),
+            bottom: bounds.bottom(),
+        })
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        let area = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (area.left < area.right && area.top < area.bottom).then_some(area)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+}
+
+/// Finds what a glyph without a clip box draws on.
+struct Measure<'a> {
+    outlines: OutlineGlyphCollection<'a>,
+    transforms: Vec<tiny_skia::Transform>,
+    /// Each one has all the ones below it in it. `None` lets nothing through.
+    clips: Vec<Option<Area>>,
+    painted: Option<Area>,
+    is_unbounded: bool,
+}
+
+impl Measure<'_> {
+    fn push_clip(&mut self, path: Option<&Path>) {
+        let area = Area::of(path, self.transforms.last().copied().unwrap_or_default());
+        self.clips.push(match self.clips.last() {
+            Some(below) => area
+                .zip(*below)
+                .and_then(|(area, below)| area.intersection(below)),
+            None => area,
+        });
+    }
+}
+
+impl ColorPainter for Measure<'_> {
+    fn push_transform(&mut self, transform: Transform) {
+        let below = self.transforms.last().copied().unwrap_or_default();
+        self.transforms.push(below.pre_concat(convert(transform)));
+    }
+
+    fn pop_transform(&mut self) {
+        self.transforms.pop();
+    }
+
+    fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
+        let path = outline(&self.outlines, glyph_id);
+        self.push_clip(path.as_ref());
+    }
+
+    fn push_clip_box(&mut self, clip_box: BoundingBox) {
+        self.push_clip(rect_path(clip_box).as_ref());
+    }
+
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
+
+    fn fill(&mut self, _: Brush<'_>) {
+        match self.clips.last() {
+            Some(Some(area)) => {
+                self.painted = Some(self.painted.map_or(*area, |painted| painted.union(*area)));
+            }
+            Some(None) => {}
+            None => self.is_unbounded = true,
+        }
+    }
+
+    fn push_layer(&mut self, _: CompositeMode) {}
+}
+
+fn rect_path(rect: BoundingBox) -> Option<Path> {
+    Rect::from_ltrb(rect.x_min, rect.y_min, rect.x_max, rect.y_max).map(PathBuilder::from_rect)
+}
+
+fn outline(outlines: &OutlineGlyphCollection<'_>, glyph_id: GlyphId) -> Option<Path> {
+    let mut pen = Pen(PathBuilder::new());
+    outlines
+        .get(glyph_id)?
+        .draw(
+            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+            &mut pen,
+        )
+        .ok()?;
+    pen.0.finish()
+}
+
 struct Layer {
     pixmap: Pixmap,
     /// How the layer goes onto the one below it.
@@ -128,6 +366,9 @@ struct Painter<'a> {
     clips: Vec<Mask>,
     /// The first one is the image.
     layers: Vec<Layer>,
+    /// The glyph needs too much memory, so nothing more is drawn. Skrifa cannot be
+    /// stopped, but `Visits` limits what it still does.
+    has_failed: bool,
 }
 
 impl Painter<'_> {
@@ -135,24 +376,24 @@ impl Painter<'_> {
         self.transforms.last().copied().unwrap_or_default()
     }
 
-    fn outline(&self, glyph_id: GlyphId) -> Option<Path> {
-        let mut pen = Pen(PathBuilder::new());
-        self.outlines
-            .get(glyph_id)?
-            .draw(
-                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                &mut pen,
-            )
-            .ok()?;
-        pen.0.finish()
+    /// Returns the size of the image if there is memory for one more layer or clip.
+    fn reserve(&mut self) -> Option<(u32, u32)> {
+        let image = &self.layers.first()?.pixmap;
+        let (width, height) = (image.width(), image.height());
+        let pixels = width as usize * height as usize;
+        // A layer has four bytes for each pixel, and a clip one.
+        let bytes = (self.layers.len() * 4 + self.clips.len() + 4) * pixels;
+        self.has_failed |= bytes > MAX_BYTES;
+        (!self.has_failed).then_some((width, height))
     }
 
     /// A clip without a path lets nothing through.
     fn push_clip(&mut self, path: Option<&Path>) {
-        let Some(size) = self.layers.first().map(|layer| &layer.pixmap) else {
-            return;
-        };
-        let Some(mut mask) = Mask::new(size.width(), size.height()) else {
+        let Some(mut mask) = self
+            .reserve()
+            .and_then(|(width, height)| Mask::new(width, height))
+        else {
+            self.has_failed = true;
             return;
         };
         if let Some(path) = path {
@@ -217,7 +458,7 @@ impl Painter<'_> {
                 extend,
             } => {
                 let mut stops = self.stops(color_stops);
-                let (start, end) = cut_negative_radii((c0, r0), (c1, r1), &mut stops)?;
+                let (start, end) = without_negative_radii((c0, r0), (c1, r1), &mut stops, extend)?;
                 RadialGradient::new(
                     point(start.0),
                     start.1,
@@ -252,7 +493,7 @@ impl Painter<'_> {
 
     fn pop_layer(&mut self) {
         // The first layer is the image and stays.
-        if self.layers.len() < 2 {
+        if self.has_failed || self.layers.len() < 2 {
             return;
         }
         let (Some(layer), Some(below)) = (self.layers.pop(), self.layers.last_mut()) else {
@@ -283,19 +524,12 @@ impl ColorPainter for Painter<'_> {
     }
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
-        let path = self.outline(glyph_id);
+        let path = outline(&self.outlines, glyph_id);
         self.push_clip(path.as_ref());
     }
 
     fn push_clip_box(&mut self, clip_box: BoundingBox) {
-        let path = Rect::from_ltrb(
-            clip_box.x_min,
-            clip_box.y_min,
-            clip_box.x_max,
-            clip_box.y_max,
-        )
-        .map(PathBuilder::from_rect);
-        self.push_clip(path.as_ref());
+        self.push_clip(rect_path(clip_box).as_ref());
     }
 
     fn pop_clip(&mut self) {
@@ -303,6 +537,9 @@ impl ColorPainter for Painter<'_> {
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
+        if self.has_failed {
+            return;
+        }
         let Some(shader) = self.shader(brush, self.transform()) else {
             return;
         };
@@ -329,11 +566,14 @@ impl ColorPainter for Painter<'_> {
         brush_transform: Option<Transform>,
         brush: Brush<'_>,
     ) {
+        if self.has_failed {
+            return;
+        }
         let transform = self.transform();
         let brush_transform = brush_transform.map_or(transform, |brush_transform| {
             transform.pre_concat(convert(brush_transform))
         });
-        let Some(path) = self.outline(glyph_id) else {
+        let Some(path) = outline(&self.outlines, glyph_id) else {
             return;
         };
         let Some(shader) = self.shader(brush, brush_transform) else {
@@ -359,10 +599,10 @@ impl ColorPainter for Painter<'_> {
 
     fn push_layer(&mut self, composite_mode: CompositeMode) {
         let Some(pixmap) = self
-            .layers
-            .first()
-            .and_then(|layer| Pixmap::new(layer.pixmap.width(), layer.pixmap.height()))
+            .reserve()
+            .and_then(|(width, height)| Pixmap::new(width, height))
         else {
+            self.has_failed = true;
             return;
         };
         self.layers.push(Layer {
@@ -404,43 +644,74 @@ type Circle = (FontPoint<f32>, f32);
 /// The place on the color line, from 0 to 1, and the color there.
 type Stop = (f32, Color);
 
-/// Cuts off the part of a gradient whose circles have a radius below zero, which
-/// Skrifa leaves to the painter. The stops go from 0 to 1 before and after.
+/// Changes the circles and the stops of a gradient so that no circle has a radius below
+/// zero, which Skrifa leaves to the painter. What the gradient shows stays the same. The
+/// stops go from 0 to 1 before and after.
 ///
-/// Returns `None` if nothing is left.
-fn cut_negative_radii(
+/// Returns `None` if the gradient shows nothing.
+fn without_negative_radii(
     start: Circle,
     end: Circle,
     stops: &mut Vec<Stop>,
+    extend: Extend,
 ) -> Option<(Circle, Circle)> {
     if start.1 >= 0.0 && end.1 >= 0.0 {
         return Some((start, end));
     }
-    if start.1 <= 0.0 && end.1 <= 0.0 {
+    let growth = end.1 - start.1;
+    if growth == 0.0 {
         return None;
     }
-    // Where the radius is zero, between 0 and 1.
-    let zero = start.1 / (start.1 - end.1);
-    let center = FontPoint::new(
-        start.0.x + (end.0.x - start.0.x) * zero,
-        start.0.y + (end.0.y - start.0.y) * zero,
-    );
-    let color = color_at(stops, zero)?;
-    if start.1 < 0.0 {
-        stops.retain(|stop| stop.0 > zero);
-        for stop in stops.iter_mut() {
-            stop.0 = (stop.0 - zero) / (1.0 - zero);
+    let circle_at = |position: f32| {
+        let center = FontPoint::new(
+            start.0.x + (end.0.x - start.0.x) * position,
+            start.0.y + (end.0.y - start.0.y) * position,
+        );
+        (center, (start.1 + growth * position).max(0.0))
+    };
+    // Where the radius is zero.
+    let zero = -start.1 / growth;
+
+    // A color line that repeats looks the same some whole periods further on.
+    let period = match extend {
+        Extend::Repeat => 1.0,
+        Extend::Reflect => 2.0,
+        _ => {
+            let color = color_at(stops, zero)?;
+            return Some(if growth > 0.0 {
+                // The line begins at the circle with no radius. If that is after the last
+                // stop, only the last color is left.
+                let last = zero.max(0.0) + 1.0;
+                let last = if zero < 1.0 { 1.0 } else { last };
+                stops.retain(|stop| stop.0 > zero);
+                for stop in stops.iter_mut() {
+                    stop.0 = (stop.0 - zero) / (last - zero);
+                }
+                stops.insert(0, (0.0, color));
+                if stops.len() == 1 {
+                    stops.push((1.0, color));
+                }
+                (circle_at(zero), circle_at(last))
+            } else {
+                let first = if zero > 0.0 { 0.0 } else { zero - 1.0 };
+                stops.retain(|stop| stop.0 < zero);
+                for stop in stops.iter_mut() {
+                    stop.0 = (stop.0 - first) / (zero - first);
+                }
+                stops.push((1.0, color));
+                if stops.len() == 1 {
+                    stops.insert(0, (0.0, color));
+                }
+                (circle_at(first), circle_at(zero))
+            });
         }
-        stops.insert(0, (0.0, color));
-        Some(((center, 0.0), end))
+    };
+    let shift = if growth > 0.0 {
+        (zero / period).ceil() * period
     } else {
-        stops.retain(|stop| stop.0 < zero);
-        for stop in stops.iter_mut() {
-            stop.0 /= zero;
-        }
-        stops.push((1.0, color));
-        Some((start, (center, 0.0)))
-    }
+        -((1.0 - zero) / period).ceil() * period
+    };
+    Some((circle_at(shift), circle_at(shift + 1.0)))
 }
 
 fn color_at(stops: &[Stop], position: f32) -> Option<Color> {
@@ -645,12 +916,96 @@ mod tests {
     }
 
     #[test]
-    fn cuts_circles_with_a_radius_below_zero() {
+    fn draws_a_whole_turn_from_the_top() {
+        let sweep = image('I');
+        assert_pixel(&sweep, 48, 2, RED);
+        assert_pixel(&sweep, 2, 50, [191, 0, 64, 255]);
+        assert_pixel(&sweep, 50, 98, [127, 0, 128, 255]);
+        assert_pixel(&sweep, 98, 51, [64, 0, 191, 255]);
+        assert_pixel(&sweep, 75, 25, RED);
+    }
+
+    #[test]
+    fn draws_circles_with_a_radius_below_zero() {
         // The color line goes from -500 to 500 font units, so its middle is in the center.
-        let radial = image('G');
-        assert_pixel(&radial, 50, 50, [127, 0, 128, 255]);
-        assert_pixel(&radial, 75, 50, [191, 0, 64, 255]);
-        assert_pixel(&radial, 50, 99, RED);
+        let half = image('G');
+        assert_pixel(&half, 50, 50, [127, 0, 128, 255]);
+        assert_pixel(&half, 75, 50, [191, 0, 64, 255]);
+        assert_pixel(&half, 50, 99, RED);
+
+        let after = image('J');
+        assert_pixel(&after, 50, 50, RED);
+        assert_pixel(&after, 75, 50, RED);
+
+        // One ring is 250 font units wide.
+        let repeated = image('K');
+        assert_pixel(&repeated, 50, 50, [124, 0, 131, 255]);
+        assert_pixel(&repeated, 60, 50, [20, 0, 235, 255]);
+        assert_pixel(&repeated, 65, 50, [224, 0, 31, 255]);
+        assert_pixel(&repeated, 90, 50, [224, 0, 31, 255]);
+
+        let reflected = image('L');
+        assert_pixel(&reflected, 50, 50, [124, 0, 131, 255]);
+        assert_pixel(&reflected, 60, 50, [20, 0, 235, 255]);
+        assert_pixel(&reflected, 65, 50, [31, 0, 224, 255]);
+        assert_pixel(&reflected, 90, 50, [224, 0, 31, 255]);
+    }
+
+    #[test]
+    fn keeps_what_a_shrinking_gradient_shows() {
+        let color = |red| Color::from_rgba(red, 0.0, 0.0, 1.0).unwrap();
+        let at = |x: f32| FontPoint::new(x, 0.0);
+        let line = || vec![(0.0, color(0.0)), (1.0, color(1.0))];
+        // The radius is zero in the middle.
+        let circles = ((at(0.0), 5.0), (at(10.0), -5.0));
+
+        let mut stops = line();
+        let result = without_negative_radii(circles.0, circles.1, &mut stops, Extend::Pad);
+        assert_eq!(result, Some(((at(0.0), 5.0), (at(5.0), 0.0))));
+        assert_eq!(stops, [(0.0, color(0.0)), (1.0, color(0.5))]);
+
+        for (extend, start, end) in [
+            (Extend::Repeat, (at(-10.0), 15.0), (at(0.0), 5.0)),
+            (Extend::Reflect, (at(-20.0), 25.0), (at(-10.0), 15.0)),
+        ] {
+            let mut stops = line();
+            let result = without_negative_radii(circles.0, circles.1, &mut stops, extend);
+            assert_eq!(result, Some((start, end)), "{extend:?}");
+            assert_eq!(stops, line());
+        }
+
+        // Before the first stop there is only its color.
+        let mut stops = line();
+        let below =
+            without_negative_radii((at(0.0), -5.0), (at(10.0), -15.0), &mut stops, Extend::Pad);
+        assert_eq!(below, Some(((at(-15.0), 10.0), (at(-5.0), 0.0))));
+        assert_eq!(stops, [(0.0, color(0.0)), (1.0, color(0.0))]);
+
+        let same =
+            without_negative_radii((at(0.0), -5.0), (at(10.0), -5.0), &mut stops, Extend::Pad);
+        assert_eq!(same, None);
+    }
+
+    #[test]
+    fn makes_room_for_what_a_glyph_without_a_clip_box_draws() {
+        let moved = image('M');
+        assert_eq!((moved.placement.left, moved.placement.width), (100, 50));
+        assert_pixel(&moved, 25, 50, GREEN);
+    }
+
+    #[test]
+    fn refuses_endless_work() {
+        let font = swash::FontRef::from_index(FONT, 0).unwrap();
+        for name in ['N', 'O'] {
+            assert!(render(&font, font.charmap().map(name), 100.0, Vector::ZERO).is_none());
+        }
+    }
+
+    #[test]
+    fn refuses_layers_that_need_too_much_memory() {
+        assert_pixel(&image('P'), 50, 50, GREEN);
+        let font = swash::FontRef::from_index(FONT, 0).unwrap();
+        assert!(render(&font, font.charmap().map('P'), 3000.0, Vector::ZERO).is_none());
     }
 
     #[test]

@@ -34,9 +34,53 @@ def fill(shape, paint):
     return {"Format": PaintFormat.PaintGlyph, "Glyph": shape, "Paint": paint}
 
 
-def line(*stops):
+def composite(mode, source, backdrop):
     return {
-        "Extend": ExtendMode.PAD,
+        "Format": PaintFormat.PaintComposite,
+        "SourcePaint": source,
+        "CompositeMode": mode,
+        "BackdropPaint": backdrop,
+    }
+
+
+def translate(paint, dx):
+    return {"Format": PaintFormat.PaintTranslate, "Paint": paint, "dx": dx, "dy": 0}
+
+
+def radial(color_line):
+    """A gradient from the center of the em to its edge."""
+    return {
+        "Format": PaintFormat.PaintRadialGradient,
+        "ColorLine": color_line,
+        "x0": 500,
+        "y0": 500,
+        "r0": 0,
+        "x1": 500,
+        "y1": 500,
+        "r1": 500,
+    }
+
+
+def sweep(start, end):
+    return {
+        "Format": PaintFormat.PaintSweepGradient,
+        "ColorLine": line((0, RED), (1, BLUE)),
+        "centerX": 500,
+        "centerY": 500,
+        "startAngle": start,
+        "endAngle": end,
+    }
+
+
+def nested(levels, wrap, paint):
+    for _ in range(levels):
+        paint = wrap(paint)
+    return paint
+
+
+def line(*stops, extend=ExtendMode.PAD):
+    return {
+        "Extend": extend,
         "ColorStop": [
             {"StopOffset": offset, "PaletteIndex": color, "Alpha": 1.0}
             for offset, color in stops
@@ -69,75 +113,60 @@ GLYPHS = {
         },
     ),
     # From red in the center to blue at the edge.
-    "C": fill(
-        "all",
-        {
-            "Format": PaintFormat.PaintRadialGradient,
-            "ColorLine": line((0, RED), (1, BLUE)),
-            "x0": 500,
-            "y0": 500,
-            "r0": 0,
-            "x1": 500,
-            "y1": 500,
-            "r1": 500,
-        },
-    ),
+    "C": fill("all", radial(line((0, RED), (1, BLUE)))),
     # Counterclockwise from red at the right, over the top, to blue at the left. The lower
     # half is after the end, so blue.
-    "D": fill(
-        "all",
-        {
-            "Format": PaintFormat.PaintSweepGradient,
-            "ColorLine": line((0, RED), (1, BLUE)),
-            "centerX": 500,
-            "centerY": 500,
-            "startAngle": 0,
-            "endAngle": 180,
-        },
-    ),
+    "D": fill("all", sweep(0, 180)),
     # Red only where the left half is.
-    "E": {
-        "Format": PaintFormat.PaintComposite,
-        "SourcePaint": fill("all", solid(RED)),
-        "CompositeMode": CompositeMode.SRC_IN,
-        "BackdropPaint": fill("left", solid(BLUE)),
-    },
+    "E": composite(
+        CompositeMode.SRC_IN, fill("all", solid(RED)), fill("left", solid(BLUE))
+    ),
     # The left half in half transparent green, moved to the right half.
-    "F": {
-        "Format": PaintFormat.PaintTranslate,
-        "Paint": fill("left", solid(GREEN, 0.5)),
-        "dx": 500,
-        "dy": 0,
-    },
+    "F": translate(fill("left", solid(GREEN, 0.5)), 500),
     # From purple in the center to red at the edge. The color line begins at a radius below
     # zero.
-    "G": fill(
-        "all",
-        {
-            "Format": PaintFormat.PaintRadialGradient,
-            "ColorLine": line((-1, BLUE), (1, RED)),
-            "x0": 500,
-            "y0": 500,
-            "r0": 0,
-            "x1": 500,
-            "y1": 500,
-            "r1": 500,
-        },
-    ),
+    "G": fill("all", radial(line((-1, BLUE), (1, RED)))),
     # Counterclockwise from red at the left, under the bottom, to blue at the right. The
     # upper half is before the start, so red.
-    "H": fill(
+    "H": fill("all", sweep(180, 360)),
+    # A whole turn from the top. The part after 360 degrees is not drawn, and the one
+    # before the start is red.
+    "I": fill("all", sweep(90, 450)),
+    # Red. The whole color line is at radii below zero.
+    "J": fill("all", radial(line((-1, BLUE), (-0.5, RED)))),
+    # Rings from red to blue. The first one begins at a radius below zero.
+    "K": fill(
         "all",
-        {
-            "Format": PaintFormat.PaintSweepGradient,
-            "ColorLine": line((0, RED), (1, BLUE)),
-            "centerX": 500,
-            "centerY": 500,
-            "startAngle": 180,
-            "endAngle": 360,
-        },
+        radial(line((-0.25, RED), (0.25, BLUE), extend=ExtendMode.REPEAT)),
+    ),
+    # Rings from red to blue and back. The first one begins at a radius below zero.
+    "L": fill(
+        "all",
+        radial(line((-0.25, RED), (0.25, BLUE), extend=ExtendMode.REFLECT)),
+    ),
+    # Green, outside of the bounds that the outlines of the font have.
+    "M": translate(fill("left", solid(GREEN)), 1000),
+    # Each level shows the next one two times, so this asks for a billion fills.
+    "N": {"Format": PaintFormat.PaintColrGlyph, "Glyph": "level0"},
+    # A painter that tries a clip and its fill in one step first may double the work at
+    # each level.
+    "O": nested(30, lambda paint: fill("all", paint), solid(RED)),
+    # Green. Each level needs two more layers.
+    "P": nested(
+        20,
+        lambda paint: composite(CompositeMode.SRC_OVER, paint, fill("all", solid(RED))),
+        fill("all", solid(GREEN)),
     ),
 }
+
+LEVELS = {
+    f"level{level}": {
+        "Format": PaintFormat.PaintColrLayers,
+        "Layers": [{"Format": PaintFormat.PaintColrGlyph, "Glyph": f"level{level + 1}"}]
+        * 2,
+    }
+    for level in range(29)
+} | {"level29": fill("all", solid(RED))}
 
 SHAPES = {
     "all": (0, 0, 1000, 1000),
@@ -150,7 +179,7 @@ SHAPES = {
 
 def main():
     builder = FontBuilder(UPEM, isTTF=True)
-    order = [".notdef", *GLYPHS, *SHAPES, "m"]
+    order = [".notdef", *GLYPHS, *LEVELS, *SHAPES, "m"]
     builder.setupGlyphOrder(order)
     builder.setupCharacterMap({ord(name): name for name in [*GLYPHS, "m"]})
     empty = TTGlyphPen(None).glyph()
@@ -183,12 +212,12 @@ def main():
     builder.font["CPAL"] = buildCPAL(
         [[(1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)]]
     )
-    # "B" has no clip box, so its size comes from the font.
+    # The size of "B" and "M" comes from what they draw.
     builder.font["COLR"] = buildCOLR(
-        GLYPHS,
+        GLYPHS | LEVELS,
         version=1,
         glyphMap=builder.font.getReverseGlyphMap(),
-        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name != "B"},
+        clipBoxes={name: (0, 0, 1000, 1000) for name in GLYPHS if name not in "BM"},
     )
     builder.save(OUT)
 
